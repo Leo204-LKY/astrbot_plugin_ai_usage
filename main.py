@@ -26,7 +26,7 @@ PLUGIN_NAME = "astrbot_plugin_ai_usage"
     PLUGIN_NAME,
     "likey",
     "AI 额度监控与查询：/agy（含 Claude Code）、/qwen、/codex",
-    "0.5.0",
+    "0.5.1",
 )
 class UsagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -207,9 +207,8 @@ class UsagePlugin(Star):
             await asyncio.sleep(interval * 60)
 
     def _qwen_series(self, now: float) -> list:
-        days = float(self.config.get("qwen_retention_days", 45) or 45)
         try:
-            stored = self.store.since(now - days * 86400, providers=("qwen",))
+            stored = self.store.since(0, providers=("qwen",))
         except Exception as e:
             logger.warning(f"[qwen] 读采样库失败，曲线先不画: {e}")
             return []
@@ -260,7 +259,6 @@ class UsagePlugin(Star):
         settings = self._qwen_settings()
         now = time.time()
         series = self._qwen_series(now) if result.get("plan") else []
-        text = qwen_report.render(result, now, tz_name=tz_name, settings=settings, series=series)
 
         img_path = ""
         if bool(self.config.get("enable_image_card", True)) and result.get("plan"):
@@ -282,14 +280,20 @@ class UsagePlugin(Star):
 
         sent = False
         if img_path:
+            compact_text = qwen_report.render(
+                result, now, tz_name=tz_name, settings=settings, series=series, compact=True
+            )
             try:
                 await event.send(
-                    event.chain_result([Comp.Plain(text), Comp.Image.fromFileSystem(img_path)])
+                    event.chain_result([Comp.Plain(compact_text), Comp.Image.fromFileSystem(img_path)])
                 )
                 sent = True
             except Exception as e:
                 logger.error(f"[qwen] 图文发送失败，退回纯文本: {e}")
         if not sent:
+            text = qwen_report.render(
+                result, now, tz_name=tz_name, settings=settings, series=series, compact=False
+            )
             try:
                 await event.send(event.plain_result(text))
             except Exception as e:
@@ -394,32 +398,41 @@ class UsagePlugin(Star):
         series = self.store.since(0, providers=("antigravity", "claude"))
         analyses = agy_report.build_analyses(series, now, lookback)
 
-        chain = [
-            Comp.Plain(
-                agy_report.summary_text(analyses, self._agy_errors, now, tz, self._agy_skipped)
-            )
-        ]
+        img_path = ""
         if bool(self.config.get("enable_image_card", True)):
             try:
-                path = await asyncio.to_thread(
-                    agy_report.render_chart,
-                    series,
-                    now,
-                    tz,
-                    str(self.data_dir / "agy_card.png"),
-                    lookback,
+                img_path = (
+                    await asyncio.to_thread(
+                        agy_report.render_chart,
+                        series,
+                        now,
+                        tz,
+                        str(self.data_dir / "agy_card.png"),
+                        lookback,
+                    )
+                    or ""
                 )
-                if path:
-                    chain.append(Comp.Image.fromFileSystem(path))
             except Exception as e:
                 logger.error(f"[agy] 出图失败，只发文本: {e}")
 
-        try:
-            await event.send(event.chain_result(chain))
-        except Exception as e:
-            logger.error(f"[agy] 发送失败，退回纯文本: {e}")
+        sent = False
+        if img_path:
+            compact_text = agy_report.summary_text(
+                analyses, self._agy_errors, now, tz, self._agy_skipped, compact=True
+            )
             try:
-                await event.send(event.plain_result(chain[0].text))
+                await event.send(
+                    event.chain_result([Comp.Plain(compact_text), Comp.Image.fromFileSystem(img_path)])
+                )
+                sent = True
+            except Exception as e:
+                logger.error(f"[agy] 发送失败，退回纯文本: {e}")
+        if not sent:
+            full_text = agy_report.summary_text(
+                analyses, self._agy_errors, now, tz, self._agy_skipped, compact=False
+            )
+            try:
+                await event.send(event.plain_result(full_text))
             except Exception as e2:
                 logger.error(f"[agy] 纯文本也发不出去: {e2}")
         event.stop_event()
@@ -427,7 +440,7 @@ class UsagePlugin(Star):
     # ------------------------------------------------------------ Codex /codex
 
     def _codex_days(self) -> float:
-        return max(1.0, float(self.config.get("codex_retention_days", 8) or 8))
+        return max(1.0, float(self.config.get("codex_retention_days", 30) or 30))
 
     async def _codex_collect_once(self, force: bool = False) -> CodexSnapshot:
         async with self._codex_lock:
@@ -484,8 +497,8 @@ class UsagePlugin(Star):
                 now = time.time()
                 tz = qwen_report._tz(str(self.config.get("timezone", "Asia/Shanghai") or "Asia/Shanghai"))
                 lookback = float(self.config.get("codex_rate_lookback_hours", 3) or 3)
-                series = self.store.since(now - self._codex_days() * 86400, providers=("codex",))
-                text = codex_report.summary_text(snapshot, series, now, tz, lookback)
+                series = self.store.since(0, providers=("codex",))
+                text = codex_report.summary_text(snapshot, series, now, tz, lookback, compact=False)
                 if bool(self.config.get("enable_image_card", True)):
                     async with self._codex_card_lock:
                         try:
@@ -494,7 +507,10 @@ class UsagePlugin(Star):
                                 self.data_dir / "codex_card.png", lookback,
                             )
                             if path:
-                                await event.send(event.chain_result([Comp.Plain(text), Comp.Image.fromFileSystem(path)]))
+                                compact_text = codex_report.summary_text(
+                                    snapshot, series, now, tz, lookback, compact=True
+                                )
+                                await event.send(event.chain_result([Comp.Plain(compact_text), Comp.Image.fromFileSystem(path)]))
                                 return
                         except Exception as e:
                             logger.warning(f"[codex] 图卡生成或发送异常: {type(e).__name__}")

@@ -33,7 +33,25 @@ def _reset(reset_at: float | None, now: float) -> str:
     return fmt_dur(reset_at - now) if reset_at > now else '已到点'
 
 
-def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookback_h: float = 3) -> str:
+def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookback_h: float = 3,
+                 compact: bool = False) -> str:
+    if compact:
+        lines = [f'📊 Codex · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}']
+        for index, account in enumerate(snapshot.accounts, 1):
+            prefix = f'账号 {index} · ' if len(snapshot.accounts) > 1 else ''
+            windows = account.windows
+            lines.append(f'{prefix}套餐 {account.plan} | 5h剩 {_remaining(windows.get("5h", {}))}'
+                         f' | 周剩 {_remaining(windows.get("weekly", {}))}')
+            if account.message:
+                lines.append(account.message)
+        if not snapshot.accounts:
+            lines.append('未找到 Codex 账号')
+        for name, raw in sorted(snapshot.images.items()):
+            seconds = raw.get('seconds')
+            period = f' · {fmt_dur(seconds)}' if seconds else ''
+            lines.append(f'生图 {name}{period}：剩 {_remaining(raw)} | 重置 {_reset(raw.get("reset_at"), now)}')
+        return '\n'.join(lines)
+
     lines = [f'📊 Codex 额度 · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}']
     for index, account in enumerate(snapshot.accounts, 1):
         if len(snapshot.accounts) > 1:
@@ -74,50 +92,52 @@ def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookba
     return '\n'.join(lines)
 
 
+def _subtitle_line(label: str, status, now: float, tail: str = '') -> str:
+    c = status.cur
+    s = f'{label}  剩余 {_percent(round(100 - c.used_pct, 2))}'
+    if status.idle:
+        s += '  ·  未开始'
+    elif c.resets_at:
+        s += f'  ·  {fmt_dur(c.resets_at - now)}后重置' if c.resets_at > now else '  ·  已到点'
+    if tail:
+        s += f'  ·  {tail}'
+    return s
+
+
 def render_chart(snapshot: CodexSnapshot, stored: Series, now: float, tz, out_path: str | Path,
                  lookback_h: float = 3) -> str | None:
-    candidates = [([_series(account, window, stored) for window in WINDOWS], index, account.plan)
+    candidates = [(_series(account, 'weekly', stored), _series(account, '5h', stored), index, account.plan)
                   for index, account in enumerate(snapshot.accounts, 1)]
     if not candidates:
         return None
-    panels, index, plan = max(candidates, key=lambda row: sum(bool(s) for s in row[0]))
-    if not any(panels):
+    weekly_series, h5_series, index, plan = max(
+        candidates, key=lambda row: (bool(row[0]), bool(row[1]))
+    )
+    if not weekly_series:
         return None
 
     import matplotlib as mpl
-    import matplotlib.dates as mdates
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
-    from matplotlib.ticker import NullLocator
 
-    axes_h, head, foot, gap = 3.0, 1.25, 0.4, 1.65  # 与 0.1.0 图表排版一致
-    height = 2 * axes_h + head + foot + gap
+    _, cycle = WINDOWS['weekly']
+    weekly_status = analyze(weekly_series, now, lookback_h)
+    h5_status = analyze(h5_series, now, lookback_h) if h5_series else None
+    account_label = f'账号 {index} · ' if len(snapshot.accounts) > 1 else ''
+    subtitle = [_subtitle_line('每周', weekly_status, now, tail=f'{account_label}套餐 {plan}')]
+    if h5_status:
+        subtitle.append(_subtitle_line('5小时', h5_status, now))
+
+    axes_h, head, foot = 3.0, 1.25, 0.52  # 单面板（每周额度），与 /agy 排版一致
+    height = axes_h + head + foot
     with mpl.rc_context({'font.sans-serif': CJK_FONTS, 'axes.unicode_minus': False}):
         fig = Figure(figsize=(7.2, height), facecolor=BG)
         FigureCanvasAgg(fig)
-        axes = fig.subplots(2, 1)
-        for ax, series, (window, (label, cycle)), color in zip(
-                axes, panels, WINDOWS.items(), ('#4f8cff', '#d97757')):
-            status = analyze(series, now, lookback_h) if series else None
-            remaining = _percent(round(100 - status.cur.used_pct, 2)) if status else '—'
-            account_label = f'账号 {index} · ' if len(snapshot.accounts) > 1 else ''
-            subtitle = [f'{account_label}套餐 {plan}   ·   剩余 {remaining}']
-            if status:
-                subtitle.append(f'重置 {_reset(status.cur.resets_at, now)}   ·   已用 {_percent(status.cur.used_pct)}')
-            projected = [stamp for stamp in (status.eta, status.cur.resets_at)
-                         if stamp and stamp > now] if status and not status.idle else []
-            right = min(projected, default=now + cycle / 6)
-            if status:
-                right = max(now, min(right, status.cur.ts + cycle * 0.96))
-            spec = PanelSpec(title=f'Codex · {label}额度', subtitle=subtitle, color=color,
-                             cycle_sec=cycle, bin_sec=1800 if window == '5h' else 7200,
-                             span_days=cycle / 86400, right=right)
-            draw_panel(ax, series, spec, now, tz, lookback_h)
-            if window == '5h':
-                ax.xaxis.set_major_locator(mdates.HourLocator(tz=tz))
-                ax.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M', tz=tz))
-                ax.xaxis.set_minor_locator(NullLocator())
-        fig.subplots_adjust(left=0.085, right=0.915, top=1 - head / height, bottom=foot / height,
-                            hspace=gap / axes_h)
+        ax = fig.subplots(1, 1)
+        spec = PanelSpec(title='Codex · 每周额度', subtitle=subtitle, color='#d97757',
+                         cycle_sec=cycle, bin_sec=7200,
+                         span_days=cycle / 86400, icon_paths=('openai.png',))
+        draw_panel(ax, weekly_series, spec, now, tz, lookback_h)
+        fig.subplots_adjust(left=0.095, right=0.905, top=1 - head / height, bottom=foot / height)
         fig.savefig(out_path, dpi=150, facecolor=BG)
     return str(out_path)

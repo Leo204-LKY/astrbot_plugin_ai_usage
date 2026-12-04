@@ -4,3 +4,4 @@ __pycache__/
 *.zip
 *.db
 *.png
+!assets/icons/*.png

@@ -238,6 +238,7 @@ def render(
     tz_name: str = "Asia/Shanghai",
     settings: dict | None = None,
     series: list | None = None,
+    compact: bool = False,
 ) -> str:
     now = now or time.time()
     tz = _tz(tz_name)
@@ -250,6 +251,26 @@ def render(
     plan = result.get("plan") or {}
     errors = result.get("errors") or []
     notes = result.get("notes") or []
+
+    if compact:
+        lines.append(f"📊 千问 Token Plan · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}")
+        if not plan:
+            lines.append("额度：没查到数据")
+        else:
+            rem = _remaining_pct(plan)
+            unit = plan.get("unit") or "Credits"
+            rem_val = plan.get("remaining")
+            if rem is not None and rem_val is not None:
+                lines.append(f"剩余 {rem:.0f}%（剩余 {_fmt_credits(rem_val)} {unit}）")
+            elif rem is not None:
+                lines.append(f"剩余 {rem:.0f}%")
+            elif rem_val is not None:
+                lines.append(f"剩余 {_fmt_credits(rem_val)} {unit}")
+            else:
+                lines.append(f"状态：{plan.get('status') or '额度未知'}")
+        if errors:
+            lines.append(f"⚠️ {'；'.join(errors)}")
+        return "\n".join(lines)
 
     lines.append(f"Qwen Token Plan · {_fmt_ts(now, tz)}")
     lines.append("")
@@ -492,8 +513,6 @@ def _curve_spec(result: dict, series: list, now: float, tz) -> "pace_mod.PanelSp
     head = f"本月  剩余 {rem:.0f}%" if rem is not None else "本月"
     if a.idle:
         head += "  ·  未开始"
-    elif a.ideal is not None:
-        head += f"  ·  理论应用 {a.ideal:.0f}% / 实际 {cur.used_pct:.0f}%"
     lines = [head]
     if cur.resets_at:
         d = datetime.fromtimestamp(cur.resets_at, tz)
@@ -508,6 +527,7 @@ def _curve_spec(result: dict, series: list, now: float, tz) -> "pace_mod.PanelSp
         span_days=cur.window_sec / 86400,     # X 轴 = 整个周期
         right=cur.resets_at if cur.resets_at and cur.resets_at > now else None,
         y_floor=1.0,
+        icon_paths=("qwen.png",),
     )
 
 
@@ -583,7 +603,23 @@ def render_card(
         kind = b[0]
         h = _BLOCK_H[kind]
         if kind == "title":
-            text(x0, y + 0.02, b[1], size=20, weight="bold")
+            title_x_in = x0
+            icon_res = pace_mod.load_icon_image("qwen.png", 22.0)
+            if icon_res is not None:
+                from matplotlib.offsetbox import AnnotationBbox
+
+                img_box, w_pt = icon_res
+                ab = AnnotationBbox(
+                    img_box,
+                    (fx(x0), fy(y + 0.02 + 0.145)),
+                    xycoords="figure fraction",
+                    box_alignment=(0.0, 0.5),
+                    frameon=False,
+                    pad=0.0,
+                )
+                fig.add_artist(ab)
+                title_x_in = x0 + (w_pt + 7.0) / 72.0
+            text(title_x_in, y + 0.02, b[1], size=20, weight="bold")
         elif kind == "sub":
             text(x0, y + 0.04, b[1], size=10.5, color=MUTED)
         elif kind == "big":

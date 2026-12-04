@@ -11,6 +11,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+
+ICONS_DIR = Path(__file__).resolve().parent / "assets" / "icons"
 
 BG, PANEL, FG, MUTED, GRID = "#1c1c1e", "#2a2a2d", "#ececec", "#9a9aa0", "#3a3a3d"
 RESET_RED = "#ff453a"
@@ -267,6 +270,42 @@ class PanelSpec:
     y_floor: float = 0.5             # 右轴最小量程（%）
     t0: float | None = None          # 可选：显式指定 X 轴左端（多面板对齐用）
     show_ghost: bool = True          # 是否叠加显示上一有效周期的虚线参考曲线
+    icon_paths: tuple[str | Path, ...] = ()  # 可选：标题左侧图标路径（支持文件名或绝对路径）
+
+
+def resolve_icon_path(icon: str | Path) -> Path | None:
+    """解析图标路径：先看传入路径本身，再看 assets/icons/；不存在时返回 None。"""
+    p = Path(icon)
+    if p.is_file():
+        return p
+    candidate = ICONS_DIR / p
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def load_icon_image(icon: str | Path, target_pt: float):
+    """读取 PNG 图标并返回 (OffsetImage, width_pt)；失败或缺失时返回 None。"""
+    from matplotlib.image import imread
+    from matplotlib.offsetbox import OffsetImage
+
+    path = resolve_icon_path(icon)
+    if path is None:
+        return None
+    try:
+        arr = imread(str(path))
+    except Exception:
+        return None
+    if arr is None or arr.ndim < 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        return None
+    h, w = arr.shape[0], arr.shape[1]
+    zoom = target_pt / float(h)
+    width_pt = w * zoom
+    max_w = target_pt * 1.4
+    if width_pt > max_w:
+        zoom = max_w / float(w)
+        width_pt = max_w
+    return OffsetImage(arr, zoom=zoom, dpi_cor=True, interpolation="antialiased"), width_pt
 
 
 def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: float = 3) -> bool:
@@ -483,8 +522,41 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
     for sp in (*ax.spines.values(), *ax2.spines.values()):
         sp.set_visible(False)
 
-    # 标题 + 关键数字
-    ax.annotate(spec.title, (0, 1), xycoords="axes fraction", xytext=(0, 56),
+    # 标题 + 图标 + 关键数字
+    title_x = 0.0
+    if spec.icon_paths:
+        from matplotlib.offsetbox import AnnotationBbox
+
+        icon_pt = 16.0
+        icon_y = 56.0 + 7.2  # 与 fontsize=14 bold (va="bottom", y=56) 视觉垂直居中对齐
+        icon_gap = 4.0
+        title_gap = 6.0
+        loaded = []
+        for ip in spec.icon_paths:
+            res = load_icon_image(ip, icon_pt)
+            if res is not None:
+                loaded.append(res)
+        if loaded:
+            cur_x = 0.0
+            for idx, (img_box, w_pt) in enumerate(loaded):
+                if idx > 0:
+                    cur_x += icon_gap
+                ab = AnnotationBbox(
+                    img_box,
+                    (0, 1),
+                    xycoords="axes fraction",
+                    xybox=(cur_x, icon_y),
+                    boxcoords="offset points",
+                    box_alignment=(0.0, 0.5),
+                    frameon=False,
+                    pad=0.0,
+                    annotation_clip=False,
+                )
+                ax.add_artist(ab)
+                cur_x += w_pt
+            title_x = cur_x + title_gap
+
+    ax.annotate(spec.title, (0, 1), xycoords="axes fraction", xytext=(title_x, 56),
                 textcoords="offset points", color=FG, fontsize=14, fontweight="bold", va="bottom")
     ax.annotate("\n".join(spec.subtitle or []), (0, 1), xycoords="axes fraction", xytext=(0, 24),
                 textcoords="offset points", color=MUTED, fontsize=9.5, va="bottom", linespacing=1.5)

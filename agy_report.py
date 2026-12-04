@@ -27,46 +27,117 @@ GROUPS = {  # key -> (标题, 主色)
     "gemini": ("Gemini 模型", "#4f8cff"),
     "claude-gpt": ("Claude / GPT 模型", "#d97757"),
 }
+GROUP_SHORT_NAMES = {
+    "gemini": "Gemini",
+    "claude-gpt": "Claude+GPT",
+}
+GROUP_ICONS = {
+    "gemini": ("gemini.png",),
+    "claude-gpt": ("claude.png", "openai.png"),
+}
 
 
 # ---------------------------------------------------------------- 文字
 
 
+def _format_provider_lines(p: str, analyses: dict[str, list[Analysis]], errors: dict[str, str],
+                           skipped: dict[str, str], now: float, tz) -> list[str]:
+    lines = [f"\n【{PROVIDER_NAMES[p]}】"]
+    if p in skipped and p not in analyses:
+        lines.append(f"ℹ️ {skipped[p]}，已跳过")
+    if p in errors:
+        lines.append(f"⚠️ 采集失败：{errors[p]}")
+    for a in analyses.get(p, []):
+        c = a.cur
+        parts = [f"{c.label.split(' · ', 1)[-1] if p != 'antigravity' else c.label}：剩 {100 - c.used_pct:.0f}%"]
+        if a.idle:
+            parts.append("⏸未开始（首次使用后开始计时）")
+            lines.append(" | ".join(parts))
+            continue
+        if a.ideal is not None:
+            diff = c.used_pct - a.ideal
+            flag = "🔴" if diff > 10 else "🟡" if diff > 0 else "🟢"
+            parts.append(f"{flag}理论 {a.ideal:.0f}% / 实际 {c.used_pct:.0f}%")
+        if a.early_reset:
+            parts.append("⚡提前重置")
+        if c.resets_at:
+            parts.append(f"{_fmt_dur(c.resets_at - now)}后重置")
+        if c.used_pct >= 99.5:
+            parts.append("❌已用完")
+        elif a.eta:
+            eh = datetime.fromtimestamp(round(a.eta / 3600) * 3600, tz)
+            parts.append(f"⏳预计{_wd(eh)}{eh:%H}:00耗尽")
+        elif a.rate is not None and c.resets_at:
+            parts.append("重置前用不完")
+        lines.append(" | ".join(parts))
+    return lines
+
+
 def summary_text(analyses: dict[str, list[Analysis]], errors: dict[str, str], now: float, tz,
-                 skipped: dict[str, str] | None = None) -> str:
+                 skipped: dict[str, str] | None = None, compact: bool = False) -> str:
     skipped = skipped or {}
+    if compact:
+        lines = [f"📊 Antigravity · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}"]
+        if "antigravity" in skipped and "antigravity" not in analyses:
+            lines.append(f"ℹ️ {skipped['antigravity']}，已跳过")
+        if "antigravity" in errors:
+            lines.append(f"⚠️ 采集失败：{errors['antigravity']}")
+        by_group: dict[str, dict[str, Analysis]] = {}
+        for a in analyses.get("antigravity", []):
+            g, _, kind = a.cur.window.partition(":")
+            by_group.setdefault(g, {})[kind or "weekly"] = a
+        ordered_groups = [g for g in GROUPS if g in by_group] + [g for g in by_group if g not in GROUPS]
+        for g in ordered_groups:
+            grp = by_group[g]
+            glabel = GROUP_SHORT_NAMES.get(g, g)
+            present = list(grp.values())
+            if present and all(a.idle for a in present):
+                lines.append(f"{glabel}：未开始")
+                continue
+            parts = []
+            aw = grp.get("weekly")
+            a5 = grp.get("5h")
+            if aw is not None:
+                if aw.idle:
+                    parts.append("周未开始")
+                else:
+                    s = f"周剩 {100 - aw.cur.used_pct:.0f}%"
+                    if aw.cur.used_pct >= 99.5:
+                        s += " ❌已用完"
+                    parts.append(s)
+            if a5 is not None:
+                if a5.idle:
+                    parts.append("5h未开始")
+                else:
+                    s = f"5h剩 {100 - a5.cur.used_pct:.0f}%"
+                    if a5.cur.used_pct >= 99.5:
+                        s += " ❌已用完"
+                    parts.append(s)
+            for k, a in grp.items():
+                if k not in ("weekly", "5h"):
+                    if a.idle:
+                        parts.append(f"{k}未开始")
+                    else:
+                        s = f"{k}剩 {100 - a.cur.used_pct:.0f}%"
+                        if a.cur.used_pct >= 99.5:
+                            s += " ❌已用完"
+                        parts.append(s)
+            lines.append(f"{glabel}：{' | '.join(parts)}")
+        for p in PROVIDER_ORDER:
+            if p == "antigravity":
+                continue
+            if p not in analyses and p not in errors and p not in skipped:
+                continue
+            lines.extend(_format_provider_lines(p, analyses, errors, skipped, now, tz))
+        if len(lines) == 1:
+            lines.append("暂无额度数据（没有启用任何数据源）")
+        return "\n".join(lines)
+
     lines = [f"📊 AI 额度 · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}"]
     for p in PROVIDER_ORDER:
         if p not in analyses and p not in errors and p not in skipped:
             continue
-        lines.append(f"\n【{PROVIDER_NAMES[p]}】")
-        if p in skipped and p not in analyses:
-            lines.append(f"ℹ️ {skipped[p]}，已跳过")
-        if p in errors:
-            lines.append(f"⚠️ 采集失败：{errors[p]}")
-        for a in analyses.get(p, []):
-            c = a.cur
-            parts = [f"{c.label.split(' · ', 1)[-1] if p != 'antigravity' else c.label}：剩 {100 - c.used_pct:.0f}%"]
-            if a.idle:
-                parts.append("⏸未开始（首次使用后开始计时）")
-                lines.append(" | ".join(parts))
-                continue
-            if a.ideal is not None:
-                diff = c.used_pct - a.ideal
-                flag = "🔴" if diff > 10 else "🟡" if diff > 0 else "🟢"
-                parts.append(f"{flag}理论 {a.ideal:.0f}% / 实际 {c.used_pct:.0f}%")
-            if a.early_reset:
-                parts.append("⚡提前重置")
-            if c.resets_at:
-                parts.append(f"{_fmt_dur(c.resets_at - now)}后重置")
-            if c.used_pct >= 99.5:
-                parts.append("❌已用完")
-            elif a.eta:
-                eh = datetime.fromtimestamp(round(a.eta / 3600) * 3600, tz)
-                parts.append(f"⏳预计{_wd(eh)}{eh:%H}:00耗尽")
-            elif a.rate is not None and c.resets_at:
-                parts.append("重置前用不完")
-            lines.append(" | ".join(parts))
+        lines.extend(_format_provider_lines(p, analyses, errors, skipped, now, tz))
     if len(lines) == 1:
         lines.append("暂无额度数据（没有启用任何数据源）")
     return "\n".join(lines)
@@ -129,6 +200,7 @@ def _draw_group(fig, ax, store_series, group, now, tz, lookback_h, days,
         span_days=days,
         right=right,
         t0=t0,
+        icon_paths=GROUP_ICONS.get(group, ()),
     )
     return draw_panel(ax, sw, spec, now, tz, lookback_h)
 
