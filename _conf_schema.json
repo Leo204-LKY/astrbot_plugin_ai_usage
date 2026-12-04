@@ -76,7 +76,7 @@
   "agy_retention_days": {
     "description": "反重力 / Claude Code 采样数据保留天数",
     "type": "int",
-    "default": 8
+    "default": 30
   },
   "keep_raw_log": {
     "description": "保存 agy 原始输出",

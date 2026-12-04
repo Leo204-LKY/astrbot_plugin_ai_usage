@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from .agy_collectors import Sample
+from .pace import find_prev_cycle, segments
 
 
 class Store:
@@ -47,11 +48,37 @@ class Store:
         r = self.db.execute("SELECT MAX(ts) FROM samples WHERE provider=?", (provider,)).fetchone()
         return r[0] or 0.0
 
-    def prune(self, keep_days: float, providers: tuple[str, ...] | None = None):
-        sql = "DELETE FROM samples WHERE ts < ?"
-        args: list = [time.time() - keep_days * 86400]
+    def prune(self, keep_days: float, providers: tuple[str, ...] | None = None, now: float | None = None):
+        """清理超过 keep_days 的旧采样，但按 (provider, window) 始终保留当前周期与最近一个有效上周期。"""
+        now_ts = time.time() if now is None else now
+        cutoff = now_ts - keep_days * 86400
+        # 只检查确实存在早于 cutoff 采样的 (provider, window)，无旧数据时直接跳过
+        sql = "SELECT DISTINCT provider, window FROM samples WHERE ts < ?"
+        args: list = [cutoff]
         if providers:
             sql += " AND provider IN (%s)" % ",".join("?" * len(providers))
             args += list(providers)
-        self.db.execute(sql, args)
+        targets = self.db.execute(sql, args).fetchall()
+        if not targets:
+            return
+        for p, w in targets:
+            rows = self.db.execute(
+                "SELECT ts, provider, window, label, used, resets_at, window_sec FROM samples "
+                "WHERE provider=? AND window=? ORDER BY ts",
+                (p, w),
+            ).fetchall()
+            if not rows:
+                continue
+            series = [Sample(rp, rw, l, u, r, ws, ts) for ts, rp, rw, l, u, r, ws in rows]
+            keep_from = cutoff
+            segs = segments(series)
+            if segs:
+                keep_from = min(keep_from, segs[-1][0].ts)
+            prev = find_prev_cycle(series, series[-1].window_sec, now_ts)
+            if prev is not None:
+                keep_from = min(keep_from, prev.samples[0].ts)
+            self.db.execute(
+                "DELETE FROM samples WHERE provider=? AND window=? AND ts < ?",
+                (p, w, keep_from),
+            )
         self.db.commit()

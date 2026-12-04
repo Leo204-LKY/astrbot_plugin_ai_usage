@@ -491,7 +491,7 @@ def _curve_spec(result: dict, series: list, now: float, tz) -> "pace_mod.PanelSp
     rem = _remaining_pct(plan)
     head = f"本月  剩余 {rem:.0f}%" if rem is not None else "本月"
     if a.idle:
-        head += "  ·  未开始（本月还没用额度）"
+        head += "  ·  未开始"
     elif a.ideal is not None:
         head += f"  ·  理论应用 {a.ideal:.0f}% / 实际 {cur.used_pct:.0f}%"
     lines = [head]

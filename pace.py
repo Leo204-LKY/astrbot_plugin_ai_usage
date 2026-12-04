@@ -48,12 +48,36 @@ class Analysis:
     rate_src: str             # "recent" / "window"
     eta: float | None         # 预计耗尽时间（epoch），None 表示重置前不会耗尽或无法估计
     idle: bool = False        # 周期还没开始计时（用完后没再用 / 从未用过），没有理论值和倒计时
+    early_reset: bool = False # 上一周期是否提前重置（>1h before scheduled resets_at）
+
+
+@dataclass
+class PrevCycle:
+    samples: list             # 上一有效周期的采样点
+    cycle_start: float        # prev_resets_at - cycle_sec
+    cycle_end: float          # prev_resets_at
+    max_used: float           # 上周期最高用量 %
+    end_used: float           # 上周期末用量 %
+    early_reset: bool         # 是否提前重置（>1h before scheduled resets_at）
+
+
+def _is_rolling_idle_point(s) -> bool:
+    """0% 且 resets_at 为空或随采集时刻向后滚动的空闲过渡点。"""
+    if s.used_pct >= IDLE_PCT:
+        return False
+    if s.resets_at is None:
+        return True
+    return abs(s.resets_at - (s.ts + s.window_sec)) < 120
 
 
 def same_window(a, b) -> bool:
     """a、b 为同一序列中相邻的两个采样（a 在前），判断是否属于同一额度周期。"""
+    a_idle = _is_rolling_idle_point(a)
+    b_idle = _is_rolling_idle_point(b)
+    if a_idle or b_idle:
+        return a_idle and b_idle  # 空闲过渡点单独成段，不污染前后有效周期
     if a.used_pct < IDLE_PCT and b.used_pct < IDLE_PCT:
-        return True  # 空闲期 reset_time 可能每次都往后滚，不能据此切段
+        return True  # 非滚动的 0% 点保持在原段内
     if b.used_pct < a.used_pct - DROP_PCT:
         return False  # 用量明显回落 = 重置了，即使 reset_time 没变
     if a.resets_at is None or b.resets_at is None:
@@ -91,18 +115,58 @@ def is_idle(seg: list, now: float) -> bool:
     return False
 
 
+def find_prev_cycle(series: list, cycle_sec: float, now: float) -> PrevCycle | None:
+    """从完整序列中找出上一个有效周期（跳过空闲段和 <12h 或 <1% 的碎片周期）。"""
+    segs = segments(series)
+    if len(segs) < 2:
+        return None
+    for i in range(len(segs) - 2, -1, -1):
+        sg = segs[i]
+        if is_idle(sg, sg[-1].ts):
+            continue
+        prev_end = sg[-1].resets_at
+        if prev_end is None:
+            continue
+        span = sg[-1].ts - sg[0].ts
+        max_used = max(s.used_pct for s in sg)
+        if span < 12 * 3600 or max_used < 1.0:
+            continue
+        next_ts = segs[i + 1][0].ts
+        early_reset = (prev_end - next_ts) > 3600
+        return PrevCycle(
+            samples=sg,
+            cycle_start=prev_end - cycle_sec,
+            cycle_end=prev_end,
+            max_used=max_used,
+            end_used=sg[-1].used_pct,
+            early_reset=early_reset,
+        )
+    return None
+
+
 def analyze(series: list, now: float, lookback_h: float = 3) -> Analysis:
-    seg = segments(series)[-1]
+    segs = segments(series)
+    seg = segs[-1]
     cur = seg[-1]
     if is_idle(seg, now):
         return Analysis(cur, None, None, "", None, idle=True)
+    # 检测上一非空闲周期是否提前重置
+    early_reset = False
+    for i in range(len(segs) - 2, -1, -1):
+        prev_sg = segs[i]
+        if is_idle(prev_sg, prev_sg[-1].ts):
+            continue
+        prev_end = prev_sg[-1].resets_at
+        if prev_end is not None and (prev_end - segs[i + 1][0].ts) > 3600:
+            early_reset = True
+        break
     ideal = rate = eta = None
     src = ""
     start = cur.resets_at - cur.window_sec if cur.resets_at else None
     if start is not None:
         ideal = max(0.0, min(100.0, (now - start) / cur.window_sec * 100))
-    # 当前周期内、最近 lookback 小时的点做线性回归
-    pts = [s for s in seg if s.ts >= now - lookback_h * 3600]
+    # 当前周期内、最近 lookback 小时的点做线性回归（滚动空闲点已在 segments 中剥离）
+    pts = [s for s in seg if s.ts >= now - lookback_h * 3600 and not _is_rolling_idle_point(s)]
     if len(pts) >= 3 and pts[-1].ts - pts[0].ts >= 1800:
         n = len(pts)
         mx = sum(p.ts for p in pts) / n
@@ -118,7 +182,7 @@ def analyze(series: list, now: float, lookback_h: float = 3) -> Analysis:
         t = now + (100 - cur.used_pct) / rate * 3600
         if cur.resets_at is None or t < cur.resets_at:
             eta = t
-    return Analysis(cur, ideal, rate, src, eta)
+    return Analysis(cur, ideal, rate, src, eta, early_reset=early_reset)
 
 
 # ---------------------------------------------------------------- 每间隔消耗
@@ -182,7 +246,7 @@ def fill_pace(ax, sg: list, cycle_end: float, cycle_sec: float, a0: float, a1: f
 
 
 def nice_ceil(v: float) -> float:
-    for step in (0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100):
+    for step in (0.5, 1, 2, 2.5, 5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100):
         if v <= step:
             return step
     return v
@@ -199,8 +263,10 @@ class PanelSpec:
     cycle_sec: float                 # 一个额度周期多长（秒）
     bin_sec: float = 2 * 3600        # 右轴柱子每根代表多久
     span_days: float | None = None   # X 轴宽度（天），默认 = 一个周期
-    right: float | None = None       # X 轴右端 epoch，默认 min(预计耗尽, 下次重置)
-    y_floor: float = 0.5             # 右轴最小量程（%）；柱高按 95 分位定
+    right: float | None = None       # X 轴右端 epoch，默认锁定当前周期 resets_at
+    y_floor: float = 0.5             # 右轴最小量程（%）
+    t0: float | None = None          # 可选：显式指定 X 轴左端（多面板对齐用）
+    show_ghost: bool = True          # 是否叠加显示上一有效周期的虚线参考曲线
 
 
 def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: float = 3) -> bool:
@@ -208,17 +274,28 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
     import matplotlib.dates as mdates
     from matplotlib.ticker import FuncFormatter, MaxNLocator, NullFormatter
 
-    sw = list(series or [])
-    aw = analyze(sw, now, lookback_h) if sw else None
+    full_sw = list(series or [])
+    aw = analyze(full_sw, now, lookback_h) if full_sw else None
     cur = aw.cur if aw else None
-    # 右端 = 预计耗尽和下次重置中较早的那个
-    ends = [t for t in ((aw.eta, cur.resets_at) if aw and not aw.idle else ()) if t and t > now]
-    right = spec.right or (min(ends) if ends else now + 3 * 3600)
-    span = spec.span_days * 86400 if spec.span_days else (max(cur.window_sec, 86400) if cur else 86400)
-    t0 = right - span
+    all_segs = segments(full_sw) if full_sw else []
+    cur_seg = all_segs[-1] if all_segs else []
+
+    # 1. X 轴范围：活动周期锁定 [cycle_start, cycle_end]（不按 eta 截断）；支持外部传入对齐范围
+    if spec.t0 is not None and spec.right is not None:
+        t0, right = spec.t0, spec.right
+        span = max(right - t0, 3600)
+    elif aw and not aw.idle and cur is not None and cur.resets_at and spec.right is None:
+        right = cur.resets_at
+        t0 = cur.resets_at - spec.cycle_sec
+        span = spec.cycle_sec
+    else:
+        span = spec.span_days * 86400 if spec.span_days else (max(cur.window_sec, 86400) if cur else max(spec.cycle_sec, 86400))
+        right = spec.right or (now + 3 * 3600)
+        t0 = spec.t0 if spec.t0 is not None else (right - span)
     pad = span * 0.025
-    if sw:
-        sw = [s for s in sw if s.ts >= t0]
+
+    # 当前周期在视野内的采样（空闲面板只保留当前空闲段，不画旧周期）
+    sw = [s for s in cur_seg if t0 - 60 <= s.ts <= right + 60] if cur_seg else []
 
     def dt(t):
         return datetime.fromtimestamp(t, tz)
@@ -227,90 +304,171 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
         d = dt(t)
         return f"{weekday_label(d)} {d:%H:%M}"
 
-    # 右轴：每个采集间隔的消耗（柱）。左轴画在上层，柱在下层。
+    # 2. 右轴：当前活动周期的每间隔消耗柱。左轴画在上层，柱在下层。
     ax2 = ax.twinx()
     ax.set_zorder(ax2.get_zorder() + 1)
     ax.patch.set_visible(False)
     ax2.set_facecolor(PANEL)
-    bars = binned_usage(sw, spec.bin_sec) if sw else []
+    bars = binned_usage(sw, spec.bin_sec) if (sw and aw and not aw.idle) else []
     if bars:
         ax2.bar([dt(t) for t, _ in bars], [d for _, d in bars],
                 width=spec.bin_sec / 86400 * 0.78, align="edge",
                 color=spec.color, alpha=0.4, linewidth=0)
-    # 刻度按 95 分位定，避免个别特别高的柱把其他柱压扁；超出的柱会被截断
-    vals = sorted(d for _, d in bars if d > 0)
-    p95 = vals[int(len(vals) * 0.95) - 1] if len(vals) >= 10 else (vals[-1] if vals else 0)
-    ax2.set_ylim(0, nice_ceil(max(p95, spec.y_floor)) * 2)  # 柱大致只占下半部分，不挡折线
-    ax2.yaxis.set_major_locator(MaxNLocator(5, steps=[1, 2, 2.5, 5, 10]))
-    ax2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}%"))
-    ax2.tick_params(colors=spec.color, labelsize=8)
+        vals = sorted(d for _, d in bars if d > 0)
+        max_bar = vals[-1] if vals else 0.0
+        p95 = vals[int(len(vals) * 0.95) - 1] if len(vals) >= 10 else max_bar
+        ax2.set_ylim(0, nice_ceil(max(max_bar, p95, spec.y_floor) * 2.2))
+        ax2.yaxis.set_major_locator(MaxNLocator(5, steps=[1, 2, 2.5, 5, 10]))
+        ax2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}%"))
+        ax2.tick_params(colors=spec.color, labelsize=8)
+        bin_h = spec.bin_sec / 3600
+        bin_label = f"每{bin_h:g}h新增" if bin_h >= 1 else f"每{spec.bin_sec / 60:g}m新增"
+        ax2.annotate(bin_label, (1, 1), xycoords="axes fraction", xytext=(4, 4),
+                     textcoords="offset points", color=spec.color, fontsize=7.5,
+                     va="bottom", ha="left")
+    else:
+        ax2.set_yticks([])
+        ax2.tick_params(right=False, labelright=False)
 
+    # 3. 上周期虚线参考曲线（Scheme A：按相对偏移对齐到当前 X 轴，不填红/绿色）
+    prev_cycle = find_prev_cycle(full_sw, spec.cycle_sec, now) if (spec.show_ghost and full_sw) else None
+    if prev_cycle is not None:
+        ghost_pts = []
+        for s in prev_cycle.samples:
+            mapped_t = t0 + (s.ts - prev_cycle.cycle_start)
+            if t0 - 60 <= mapped_t <= right + 60:
+                ghost_pts.append((mapped_t, s.used_pct))
+        if len(ghost_pts) >= 2:
+            ax.plot([dt(t) for t, _ in ghost_pts], [u for _, u in ghost_pts],
+                    color=spec.color, lw=1.1, ls=(0, (4, 3)), alpha=0.35,
+                    drawstyle="steps-post", solid_joinstyle="miter", clip_on=False, zorder=3)
+            end_t, end_u = ghost_pts[-1]
+            if prev_cycle.early_reset:
+                ax.plot([dt(end_t)], [end_u], marker="o", mfc=PANEL, mec=spec.color,
+                        mew=1.2, ms=5, alpha=0.75, clip_on=False, zorder=3.5)
+            ghost_label = f"上周期 {prev_cycle.end_used:.0f}%"
+            end_frac = (end_t - t0) / span if span > 0 else 0.5
+            if end_frac > 0.72:
+                g_ha, g_dx = "right", -6
+            else:
+                g_ha, g_dx = "left", 6
+            g_dy = -10 if end_u > 88 else 5
+            g_va = "top" if end_u > 88 else "bottom"
+            ax.annotate(ghost_label, (dt(end_t), end_u), xytext=(g_dx, g_dy),
+                        textcoords="offset points", ha=g_ha, va=g_va,
+                        color=MUTED, fontsize=7.5, alpha=0.85, zorder=4)
+
+    # 4. 主曲线与理论线
     if sw and cur is not None:
-        segs = segments(sw)
-        last = len(segs) - 1
-        # 每一段：白线 = 理论已用；理论线与实际折线之间填色，红 = 用得比理论快，绿 = 有余量。
-        # 当前周期亮，更早的周期淡，作为参考。
-        # 每段只画到下一段开始为止（提前重置时旧周期的线不再延伸到现在），空闲未开始的段不画。
-        prev_end = t0
-        for i, sg in enumerate(segs):
-            r = sg[-1].resets_at
-            seg_end = segs[i + 1][0].ts if i < last else now
-            if r is None or is_idle(sg, sg[-1].ts if i < last else now):
-                prev_end = max(prev_end, min(seg_end, now))
-                continue
-            a0, a1 = max(r - spec.cycle_sec, prev_end), min(r, seg_end, now)
-            if a1 > a0:
-                k = 1.0 if i == last else 0.4
-                ax.plot([dt(a0), dt(a1)],
-                        [(a0 - r + spec.cycle_sec) / spec.cycle_sec * 100,
-                         (a1 - r + spec.cycle_sec) / spec.cycle_sec * 100],
-                        color="white", lw=1.1, alpha=0.85 * k)
-                fill_pace(ax, sg, r, spec.cycle_sec, max(a0, sg[0].ts), a1, dt, 0.2 if i == last else 0.07)
-                prev_end = a1
-        if cur.resets_at and not aw.idle:
-            ax.plot([dt(now), dt(cur.resets_at)], [aw.ideal, 100], color="white", lw=1, alpha=0.25, ls=(0, (2, 3)))
+        if aw.idle:
+            # 空闲面板：仅画 0% 水平线，不画理论线和旧周期填色
+            ax.plot([dt(s.ts) for s in sw], [s.used_pct for s in sw], color=spec.color,
+                    lw=1.4, alpha=0.75, drawstyle="steps-post", clip_on=False, zorder=4)
+            ax.plot([dt(cur.ts)], [cur.used_pct], "o", color=spec.color, ms=4, clip_on=False, zorder=5)
+        else:
+            r = cur.resets_at
+            if r is not None:
+                a0, a1 = max(r - spec.cycle_sec, t0), min(r, now)
+                if a1 > a0:
+                    ax.plot([dt(a0), dt(a1)],
+                            [(a0 - r + spec.cycle_sec) / spec.cycle_sec * 100,
+                             (a1 - r + spec.cycle_sec) / spec.cycle_sec * 100],
+                            color="white", lw=1.1, alpha=0.85, zorder=3)
+                    fill_pace(ax, sw, r, spec.cycle_sec, max(a0, sw[0].ts), a1, dt, 0.2)
+                if r > now and aw.ideal is not None:
+                    ax.plot([dt(now), dt(r)], [aw.ideal, 100], color="white", lw=1, alpha=0.25, ls=(0, (2, 3)), zorder=3)
 
-        # 折线：周期内已用（贴顶 100% 时不能被裁掉一半，所以 clip_on=False）
-        for i, sg in enumerate(segs):
-            ax.plot([dt(s.ts) for s in sg], [s.used_pct for s in sg], color=spec.color,
-                    lw=1.7 if i == last else 1.2, alpha=1 if i == last else 0.5,
-                    drawstyle="steps-post", solid_joinstyle="miter", clip_on=False, zorder=4)
-        ax.plot([dt(cur.ts)], [cur.used_pct], "o", color=spec.color, ms=4.5, clip_on=False, zorder=5)
+            # 当前周期实际折线（贴顶 100% 时不能被裁掉一半，所以 clip_on=False）
+            ax.plot([dt(s.ts) for s in sw], [s.used_pct for s in sw], color=spec.color,
+                    lw=1.7, alpha=1.0, drawstyle="steps-post", solid_joinstyle="miter", clip_on=False, zorder=4)
+            ax.plot([dt(cur.ts)], [cur.used_pct], "o", color=spec.color, ms=4.5, clip_on=False, zorder=5)
 
-        # 预测：虚线 + 耗尽点的 ×
-        if aw.rate and aw.rate > 0 and cur.used_pct < 99.5:
-            end = aw.eta or cur.resets_at
-            if end:
-                y_end = min(100, cur.used_pct + aw.rate * (end - now) / 3600)
-                ax.plot([dt(now), dt(end)], [cur.used_pct, y_end], ls=(0, (4, 3)), color=spec.color, lw=1.4,
-                        clip_on=False, zorder=4)
-                if aw.eta:
-                    ax.plot([dt(aw.eta)], [100], marker="X", color=RESET_RED, ms=8, clip_on=False, zorder=6)
-                    eh = dt(round(aw.eta / 3600) * 3600)
-                    ax.annotate(f"{weekday_label(eh)} {eh:%H}:00", (dt(aw.eta), 100), xytext=(6, -20),
-                                textcoords="offset points", ha="right", color=RESET_RED, fontsize=9, zorder=7,
-                                bbox=dict(boxstyle="round,pad=0.25", fc=PANEL, ec="none"))
+            # 预测：虚线 + 耗尽点的 ×（标签自适应防重叠）
+            if aw.rate and aw.rate > 0 and cur.used_pct < 99.5:
+                end = aw.eta or cur.resets_at
+                if end:
+                    y_end = min(100, cur.used_pct + aw.rate * (end - now) / 3600)
+                    ax.plot([dt(now), dt(end)], [cur.used_pct, y_end], ls=(0, (4, 3)), color=spec.color, lw=1.4,
+                            clip_on=False, zorder=4)
+                    if aw.eta and t0 <= aw.eta <= right:
+                        ax.plot([dt(aw.eta)], [100], marker="X", color=RESET_RED, ms=8, clip_on=False, zorder=6)
+                        eh = dt(round(aw.eta / 3600) * 3600)
+                        eta_frac = (aw.eta - t0) / span if span > 0 else 0.5
+                        if eta_frac < 0.78:
+                            e_ha, e_dx, e_dy = "left", 8, -14
+                        else:
+                            e_ha, e_dx, e_dy = "right", -14, -5
+                        ax.annotate(f"{weekday_label(eh)} {eh:%H}:00", (dt(aw.eta), 100), xytext=(e_dx, e_dy),
+                                    textcoords="offset points", ha=e_ha, va="top", color=RESET_RED, fontsize=8.5, zorder=7,
+                                    bbox=dict(boxstyle="round,pad=0.25", fc=PANEL, ec="none", alpha=0.88))
 
-        # 红色竖虚线：上次 / 下次重置，时间标在图框上方
-        if cur.resets_at and not aw.idle:
-            for t, ha in ((cur.resets_at - spec.cycle_sec, "left"), (cur.resets_at, "right")):
-                if t0 - 60 <= t <= right + 60:
-                    ax.axvline(dt(t), color=RESET_RED, ls="--", lw=1.2, alpha=0.85)
-                    ax.annotate(day_hm(t), (dt(t), 1), xycoords=("data", "axes fraction"),
-                                xytext=(3 if ha == "left" else -3, 3), textcoords="offset points",
-                                color=RESET_RED, fontsize=8.5, va="bottom", ha=ha)
+            # 红色竖虚线：周期起点 / 下次重置；仅在右端（下次重置）标时间
+            if cur.resets_at:
+                for t, show_lbl in ((cur.resets_at - spec.cycle_sec, False), (cur.resets_at, True)):
+                    if t0 - 60 <= t <= right + 60:
+                        ax.axvline(dt(t), color=RESET_RED, ls="--", lw=1.2, alpha=0.85)
+                        if show_lbl:
+                            ax.annotate(day_hm(t), (dt(t), 1), xycoords=("data", "axes fraction"),
+                                        xytext=(-3, 3), textcoords="offset points",
+                                        color=RESET_RED, fontsize=8.5, va="bottom", ha="right")
 
-    ax.axvline(dt(now), color=MUTED, lw=0.8, alpha=0.6)
-    ax.set_xlim(dt(t0 - pad * 0.3), dt(right + pad))
+            # 当前时刻线旁标出理论 / 实际百分比（防重叠）
+            if t0 <= now <= right:
+                val_ha = "right" if ((now - t0) / span if span > 0 else 0.5) > 0.78 else "left"
+                val_dx = -6 if val_ha == "right" else 6
+                y_act = float(cur.used_pct)
+                y_idl = float(aw.ideal) if aw.ideal is not None else None
+                min_gap = 11.0
+                if y_idl is not None:
+                    if abs(y_idl - y_act) < min_gap:
+                        mid = (y_idl + y_act) / 2
+                        if y_idl >= y_act:
+                            y_idl = min(92.0, mid + min_gap / 2)
+                            y_act = max(7.0, y_idl - min_gap)
+                        else:
+                            y_act = min(92.0, mid + min_gap / 2)
+                            y_idl = max(7.0, y_act - min_gap)
+                    else:
+                        y_idl = max(7.0, min(92.0, y_idl))
+                        y_act = max(7.0, min(92.0, y_act))
+                    ax.annotate(f"理论 {aw.ideal:.0f}%", (dt(now), y_idl), xytext=(val_dx, 0),
+                                textcoords="offset points", ha=val_ha, va="center",
+                                color=FG, fontsize=8, alpha=0.9, zorder=6,
+                                bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.82))
+                else:
+                    y_act = max(7.0, min(92.0, y_act))
+                ax.annotate(f"实际 {cur.used_pct:.0f}%", (dt(now), y_act), xytext=(val_dx, 0),
+                            textcoords="offset points", ha=val_ha, va="center",
+                            color=spec.color, fontsize=8, fontweight="bold", zorder=6,
+                            bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.82))
+
+    # 5. 当前时刻竖线 + "现在 HH:MM" 标签
+    ax.axvline(dt(now), color=MUTED, lw=0.9, alpha=0.65, zorder=3)
+    if t0 <= now <= right:
+        now_dt = dt(now)
+        now_frac = (now - t0) / span if span > 0 else 0.5
+        now_ha = "right" if now_frac > 0.85 else "left"
+        now_dx = -4 if now_ha == "right" else 4
+        ax.annotate(f"现在 {now_dt:%H:%M}", (dt(now), 0.97), xycoords=("data", "axes fraction"),
+                    xytext=(now_dx, 0), textcoords="offset points",
+                    color=MUTED, fontsize=7.5, va="top", ha=now_ha, zorder=6,
+                    bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.75))
+
+    ax.set_xlim(dt(t0 - pad), dt(right + pad))
     ax.set_ylim(0, 100)
     ax.set_yticks(range(0, 101, 20))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}%"))
+    ax.annotate("累计已用", (0, 1), xycoords="axes fraction", xytext=(-4, 4),
+                textcoords="offset points", color=MUTED, fontsize=7.5, va="bottom", ha="right")
+
     if span <= 9 * 86400:
-        # 短周期（agy 一周）：0 点画分隔线，星期名写在当天正中（12 点）
+        # 短周期（agy 一周）：0 点画分隔线，两行 "MM/DD\n周X" 写在当天正中（12 点）
         ax.xaxis.set_major_locator(mdates.DayLocator(tz=tz))
         ax.xaxis.set_major_formatter(NullFormatter())
         ax.xaxis.set_minor_locator(mdates.HourLocator(byhour=12, tz=tz))
-        ax.xaxis.set_minor_formatter(FuncFormatter(lambda v, _: weekday_label(mdates.num2date(v, tz))))
+        ax.xaxis.set_minor_formatter(FuncFormatter(
+            lambda v, _: f"{mdates.num2date(v, tz):%m/%d}\n{weekday_label(mdates.num2date(v, tz))}"
+        ))
     else:
         # 长周期（qwen 一个月）：每 7 天一条主刻度 + 日期标签，免得挤成一团
         step = 7 if span > 14 * 86400 else 3
@@ -319,7 +477,7 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
         ax.xaxis.set_minor_locator(mdates.DayLocator(tz=tz))
         ax.xaxis.set_minor_formatter(NullFormatter())
     ax.tick_params(which="both", colors=MUTED, labelsize=8)
-    ax.tick_params(axis="x", which="both", length=0, pad=6)
+    ax.tick_params(axis="x", which="both", length=0, pad=5)
     ax.grid(True, which="major", color=GRID, lw=0.6)  # 双轴时 ax2 的 x 刻度被隐藏，网格要画在 ax 上
     ax.set_axisbelow(True)
     for sp in (*ax.spines.values(), *ax2.spines.values()):

@@ -55,6 +55,8 @@ def summary_text(analyses: dict[str, list[Analysis]], errors: dict[str, str], no
                 diff = c.used_pct - a.ideal
                 flag = "🔴" if diff > 10 else "🟡" if diff > 0 else "🟢"
                 parts.append(f"{flag}理论 {a.ideal:.0f}% / 实际 {c.used_pct:.0f}%")
+            if a.early_reset:
+                parts.append("⚡提前重置")
             if c.resets_at:
                 parts.append(f"{_fmt_dur(c.resets_at - now)}后重置")
             if c.used_pct >= 99.5:
@@ -91,22 +93,23 @@ def _subtitle(a5: Analysis | None, aw: Analysis | None, now: float) -> list[str]
         c = aw.cur
         s = f"每周  剩余 {100 - c.used_pct:.0f}%"
         if aw.idle:
-            s += "  ·  未开始（首次使用后开始计时）"
-        elif aw.ideal is not None:
-            s += f"  ·  理论应用 {aw.ideal:.0f}% / 实际 {c.used_pct:.0f}%"
+            s += "  ·  未开始"
+        elif c.resets_at:
+            s += f"  ·  {_fmt_dur(c.resets_at - now)}后重置"
         lines.append(s)
     if a5:
         c = a5.cur
         s = f"5小时  剩余 {100 - c.used_pct:.0f}%"
         if a5.idle:
-            s += "  ·  未开始（首次使用后开始计时）"
+            s += "  ·  未开始"
         elif c.resets_at:
             s += f"  ·  {_fmt_dur(c.resets_at - now)}后重置"
         lines.append(s)
     return lines
 
 
-def _draw_group(fig, ax, store_series, group, now, tz, lookback_h, days) -> bool:
+def _draw_group(fig, ax, store_series, group, now, tz, lookback_h, days,
+                shared_xlim: tuple[float, float] | None = None) -> bool:
     s5 = store_series.get(("antigravity", f"{group}:5h"), [])
     sw = store_series.get(("antigravity", f"{group}:weekly"), [])
     if not s5 and not sw:
@@ -114,6 +117,9 @@ def _draw_group(fig, ax, store_series, group, now, tz, lookback_h, days) -> bool
     title, color = GROUPS.get(group, (group, "#4f8cff"))
     a5 = analyze(s5, now, lookback_h) if s5 else None
     aw = analyze(sw, now, lookback_h) if sw else None
+    t0 = right = None
+    if (aw is None or aw.idle) and shared_xlim is not None:
+        t0, right = shared_xlim
     spec = PanelSpec(
         title=f"Antigravity · {title}",
         subtitle=_subtitle(a5, aw, now),
@@ -121,6 +127,8 @@ def _draw_group(fig, ax, store_series, group, now, tz, lookback_h, days) -> bool
         cycle_sec=WEEK,
         bin_sec=BIN_SEC,
         span_days=days,
+        right=right,
+        t0=t0,
     )
     return draw_panel(ax, sw, spec, now, tz, lookback_h)
 
@@ -134,6 +142,16 @@ def render_chart(store_series: dict[tuple[str, str], list[Sample]], now: float, 
     if not groups:  # 没有 Antigravity 数据（例如没装 agy）就不出图
         return None
 
+    # 寻找首个活动周期面板的 X 轴范围，供空闲面板对齐「现在」竖线
+    shared_xlim: tuple[float, float] | None = None
+    for g in groups:
+        sw = store_series.get(("antigravity", f"{g}:weekly"), [])
+        if sw:
+            aw = analyze(sw, now, lookback_h)
+            if not aw.idle and aw.cur.resets_at:
+                shared_xlim = (aw.cur.resets_at - WEEK, aw.cur.resets_at)
+                break
+
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -141,12 +159,12 @@ def render_chart(store_series: dict[tuple[str, str], list[Sample]], now: float, 
     plt.rcParams["font.sans-serif"] = CJK_FONTS
     plt.rcParams["axes.unicode_minus"] = False
     n = len(groups)
-    axes_h, head, foot, gap = 3.0, 1.25, 0.4, 1.65  # 英寸：图高、顶部标题区、底部、两图之间
+    axes_h, head, foot, gap = 3.0, 1.25, 0.52, 1.72  # 英寸：图高、顶部标题区、底部（双行刻度）、两图之间
     height = n * axes_h + head + foot + (n - 1) * gap
     fig, axes = plt.subplots(n, 1, figsize=(7.2, height), facecolor=BG, squeeze=False)
     for ax, g in zip(axes[:, 0], groups):
-        _draw_group(fig, ax, store_series, g, now, tz, lookback_h, days)
-    fig.subplots_adjust(left=0.085, right=0.915, top=1 - head / height, bottom=foot / height,
+        _draw_group(fig, ax, store_series, g, now, tz, lookback_h, days, shared_xlim=shared_xlim)
+    fig.subplots_adjust(left=0.095, right=0.905, top=1 - head / height, bottom=foot / height,
                         hspace=gap / axes_h)
     fig.savefig(out_path, dpi=150, facecolor=BG)
     plt.close(fig)

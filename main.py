@@ -26,7 +26,7 @@ PLUGIN_NAME = "astrbot_plugin_ai_usage"
     PLUGIN_NAME,
     "likey",
     "AI 额度监控与查询：/agy（含 Claude Code）、/qwen、/codex",
-    "0.4.0",
+    "0.5.0",
 )
 class UsagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -333,7 +333,7 @@ class UsagePlugin(Star):
                     self._agy_errors[name] = str(e)[:200]
                     logger.warning(f"[agy] {name} 采集失败: {e}")
             self.store.prune(
-                float(self.config.get("agy_retention_days", 8) or 8),
+                float(self.config.get("agy_retention_days", 30) or 30),
                 providers=("antigravity", "claude"),
             )
 
@@ -391,7 +391,7 @@ class UsagePlugin(Star):
         now = time.time()
         tz = qwen_report._tz(str(self.config.get("timezone", "Asia/Shanghai") or "Asia/Shanghai"))
         lookback = float(self.config.get("agy_rate_lookback_hours", 3) or 3)
-        series = self.store.since(now - 7 * 86400, providers=("antigravity", "claude"))
+        series = self.store.since(0, providers=("antigravity", "claude"))
         analyses = agy_report.build_analyses(series, now, lookback)
 
         chain = [
