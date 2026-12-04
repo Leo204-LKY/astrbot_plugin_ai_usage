@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -100,6 +100,46 @@ def segments(series: list) -> list[list]:
     return segs
 
 
+class _SettledSample:
+    """非 dataclass 采样对象的轻量只读代理，仅覆写 used_pct，绝不修改原对象。"""
+
+    __slots__ = ("_orig", "used_pct")
+
+    def __init__(self, orig, used_pct: float):
+        self._orig = orig
+        self.used_pct = used_pct
+
+    def __getattr__(self, name: str):
+        return getattr(self._orig, name)
+
+
+def _with_used_pct(s, used_pct: float):
+    if is_dataclass(s) and not isinstance(s, type):
+        return replace(s, used_pct=used_pct)
+    if hasattr(s, "_replace"):
+        return s._replace(used_pct=used_pct)
+    return _SettledSample(s, used_pct)
+
+
+def settle_segment(seg: list) -> list:
+    """单周期逆向结算（suffix_min）：消除预扣后退回造成的周期内回落尖峰。
+
+    仅对 segments() 切分后的单个周期调用，绝不跨重置边界；
+    从后往前扫 settled[i] = min(raw[i], settled[i + 1])，保持末尾值不变，
+    并返回浅拷贝，绝不修改原始采样对象或数据库记录。
+    """
+    if not seg:
+        return []
+    out = [None] * len(seg)
+    running_min = seg[-1].used_pct
+    for i in range(len(seg) - 1, -1, -1):
+        s = seg[i]
+        if s.used_pct < running_min:
+            running_min = s.used_pct
+        out[i] = _with_used_pct(s, running_min)
+    return out
+
+
 def is_idle(seg: list, now: float) -> bool:
     """这一段的周期是否还没开始计时。"""
     cur = seg[-1]
@@ -131,17 +171,18 @@ def find_prev_cycle(series: list, cycle_sec: float, now: float) -> PrevCycle | N
         if prev_end is None:
             continue
         span = sg[-1].ts - sg[0].ts
-        max_used = max(s.used_pct for s in sg)
+        settled_sg = settle_segment(sg)
+        max_used = max(s.used_pct for s in settled_sg)
         if span < 12 * 3600 or max_used < 1.0:
             continue
         next_ts = segs[i + 1][0].ts
         early_reset = (prev_end - next_ts) > 3600
         return PrevCycle(
-            samples=sg,
+            samples=settled_sg,
             cycle_start=prev_end - cycle_sec,
             cycle_end=prev_end,
             max_used=max_used,
-            end_used=sg[-1].used_pct,
+            end_used=settled_sg[-1].used_pct,
             early_reset=early_reset,
         )
     return None
@@ -149,9 +190,10 @@ def find_prev_cycle(series: list, cycle_sec: float, now: float) -> PrevCycle | N
 
 def analyze(series: list, now: float, lookback_h: float = 3) -> Analysis:
     segs = segments(series)
-    seg = segs[-1]
+    raw_seg = segs[-1]
+    seg = settle_segment(raw_seg)
     cur = seg[-1]
-    if is_idle(seg, now):
+    if is_idle(raw_seg, now):
         return Analysis(cur, None, None, "", None, idle=True)
     # 检测上一非空闲周期是否提前重置
     early_reset = False
@@ -194,20 +236,27 @@ def analyze(series: list, now: float, lookback_h: float = 3) -> Analysis:
 def interval_usage(sw: list) -> list[tuple[float, float, float]]:
     """每个采集间隔新消耗的额度：(区间起点, 区间宽度秒, 消耗 %)。
 
-    用量会小幅回吐（agy 实测 ±1%），所以按周期内的最高水位算增量，回吐后再涨回来不重复计；
+    先按原始采样切分周期，再对每个周期独立做逆向结算（settle_segment），
+    使柱状图反映真实净消耗而不会被预扣尖峰虚增；
     跨周期且用量下降 = 重置，取重置后的用量；reset_time 变了但用量没降，只算增量。"""
+    if not sw:
+        return []
+    settled_segs = [settle_segment(sg) for sg in segments(sw)]
     out = []
-    hw = None
-    for a, b in zip(sw, sw[1:]):
-        if b.ts <= a.ts:
+    prev_last = None
+    for sg in settled_segs:
+        if not sg:
             continue
-        if hw is None:
-            hw = a.used_pct
-        if not same_window(a, b) and b.used_pct < a.used_pct:
-            d, hw = b.used_pct, b.used_pct
-        else:
-            d, hw = max(0.0, b.used_pct - hw), max(hw, b.used_pct)
-        out.append((a.ts, min(b.ts - a.ts, 3 * 3600), d))
+        if prev_last is not None:
+            a, b = prev_last, sg[0]
+            if b.ts > a.ts:
+                d = b.used_pct if b.used_pct < a.used_pct else max(0.0, b.used_pct - a.used_pct)
+                out.append((a.ts, min(b.ts - a.ts, 3 * 3600), d))
+        for a, b in zip(sg, sg[1:]):
+            if b.ts <= a.ts:
+                continue
+            out.append((a.ts, min(b.ts - a.ts, 3 * 3600), max(0.0, b.used_pct - a.used_pct)))
+        prev_last = sg[-1]
     return out
 
 
@@ -317,7 +366,7 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
     aw = analyze(full_sw, now, lookback_h) if full_sw else None
     cur = aw.cur if aw else None
     all_segs = segments(full_sw) if full_sw else []
-    cur_seg = all_segs[-1] if all_segs else []
+    cur_seg = settle_segment(all_segs[-1]) if all_segs else []
 
     # 1. X 轴范围：活动周期锁定 [cycle_start, cycle_end]（不按 eta 截断）；支持外部传入对齐范围
     if spec.t0 is not None and spec.right is not None:

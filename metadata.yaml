@@ -2,7 +2,7 @@ name: astrbot_plugin_ai_usage
 display_name: AI 额度监控
 desc: 定时采集并查询 Antigravity（含 Claude Code）、千问 Token Plan 与 Codex 额度，支持 /agy、/qwen、/codex 出图
 short_desc: /agy、/qwen、/codex AI 额度监控与查询
-version: 0.5.1
+version: 0.5.2
 author: LKY
 repo: ""
 astrbot_version: ">=4.9.2"
