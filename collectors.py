@@ -1,0 +1,467 @@
+"""额度采集器。不依赖 AstrBot，可单独测试。
+
+每个采集器返回 list[Sample]，used_pct 为已用百分比 (0-100)。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime
+
+H5 = 5 * 3600
+WEEK = 7 * 86400
+WIN_NAMES = {"5h": "5小时", "weekly": "每周"}
+
+
+class SourceUnavailable(Exception):
+    """本机没有这个数据源（没装 agy、没有凭据文件等），静默跳过，不算错误。"""
+
+
+@dataclass
+class Sample:
+    provider: str          # antigravity / claude / codex
+    window: str            # 唯一键，例如 "gemini:5h"
+    label: str             # 展示名，例如 "Gemini · 5h"
+    used_pct: float
+    resets_at: float | None
+    window_sec: int
+    ts: float = field(default_factory=time.time)
+
+
+# ---------------------------------------------------------------- 工具函数
+
+_DUR_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(d|day|days|天|h|hr|hrs|hour|hours|小时|m|min|mins|minute|minutes|分钟?)\b", re.I)
+
+
+def parse_duration(text: str) -> float | None:
+    """把 '3h 20m' / '2 days 4 hours' / '1天11小时' 解析为秒。"""
+    total, hit = 0.0, False
+    for num, unit in _DUR_RE.findall(text or ""):
+        u = unit.lower()
+        mul = 86400 if u[0] in "d天" else 3600 if (u[0] == "h" or u == "小时") else 60
+        total += float(num) * mul
+        hit = True
+    return total if hit else None
+
+
+def parse_time(v, now: float | None = None) -> float | None:
+    """数字(秒/毫秒)、ISO 字符串或 'resets in 3h' 这类相对描述 -> epoch 秒。"""
+    now = now or time.time()
+    if v is None or v == "":
+        return None
+    if isinstance(v, (int, float)):
+        return v / 1000 if v > 1e12 else float(v)
+    if isinstance(v, dict):  # protobuf Timestamp: {"seconds": ..., "nanos": ...}
+        if "seconds" in v:
+            return float(v["seconds"])
+        return None
+    s = str(v).strip()
+    if re.fullmatch(r"\d+(\.\d+)?", s):
+        return parse_time(float(s), now)
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        pass
+    d = parse_duration(s)
+    return now + d if d is not None else None
+
+
+def _group_key(name: str) -> tuple[str, str]:
+    n = (name or "").lower()
+    if "gemini" in n:
+        return "gemini", "Gemini"
+    if "claude" in n or "gpt" in n:
+        return "claude-gpt", "Claude+GPT"
+    slug = re.sub(r"[^a-z0-9]+", "-", n).strip("-") or "default"
+    return slug, name or "Default"
+
+
+def _window_kind(text: str, resets_at: float | None, now: float) -> tuple[str, int]:
+    t = (text or "").lower()
+    if re.search(r"week|weekly|7d|7-day|seven|每周|周", t):
+        return "weekly", WEEK
+    if re.search(r"5h|5-hour|five|session|hour|小时", t):
+        return "5h", H5
+    if resets_at and resets_at - now > H5 + 600:
+        return "weekly", WEEK
+    return "5h", H5
+
+
+# ---------------------------------------------------------------- Antigravity
+
+_NAME_KEYS = ("displayName", "bucketId", "label", "modelName", "model", "name", "id")
+_RESET_KEYS = ("resetTime", "resetAt", "resetsAt", "reset_time", "resets_at", "nextReset")
+
+
+def _first(d: dict, keys) -> str | None:
+    for k in keys:
+        v = d.get(k)
+        if isinstance(v, str) and v:
+            return v
+    return None
+
+
+def parse_antigravity(obj, now: float | None = None) -> list[Sample]:
+    """在任意 JSON 中查找 remainingFraction，兼容
+    RetrieveUserQuotaSummary（groups[].buckets[].remaining.remainingFraction）和
+    GetUserStatus（clientModelConfigs[].quotaInfo.remainingFraction）两种结构。"""
+    now = now or time.time()
+    leaves: list[tuple[float, list[dict]]] = []
+
+    def walk(node, chain):
+        if isinstance(node, dict):
+            if "remainingFraction" in node:
+                try:
+                    leaves.append((float(node["remainingFraction"]), chain + [node]))
+                except (TypeError, ValueError):
+                    pass
+            for v in node.values():
+                walk(v, chain + [node])
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, chain)
+        elif isinstance(node, str) and node.lstrip().startswith(("{", "[")):
+            try:  # print 模式可能把 JSON 包在字符串字段里
+                walk(json.loads(node), chain)
+            except ValueError:
+                pass
+
+    walk(obj, [])
+
+    best: dict[str, Sample] = {}
+    for frac, chain in leaves:
+        # 从叶子往上找重置时间和名字
+        resets_at, desc = None, ""
+        names = []
+        for d in reversed(chain):
+            if resets_at is None:
+                for k in _RESET_KEYS:
+                    if k in d:
+                        resets_at = parse_time(d[k], now)
+                        break
+            if not desc and isinstance(d.get("description"), str):
+                desc = d["description"]
+            n = _first(d, _NAME_KEYS)
+            if n:
+                names.append(n)
+        if resets_at is None and desc:
+            resets_at = parse_time(desc, now)
+        names = list(dict.fromkeys(names))  # 去重，保持由近到远
+        group_src = names[-1] if names else ""
+        # 最外层名字不带模型家族信息时，用最近的名字
+        if _group_key(group_src)[0] not in ("gemini", "claude-gpt") and names:
+            group_src = next((n for n in names if _group_key(n)[0] in ("gemini", "claude-gpt")), group_src)
+        gkey, gname = _group_key(group_src)
+        wkind, wsec = _window_kind(" ".join(names) + " " + desc, resets_at, now)
+        key = f"{gkey}:{wkind}"
+        used = max(0.0, min(100.0, (1 - frac) * 100))
+        s = Sample("antigravity", key, f"{gname} · {WIN_NAMES[wkind]}", used, resets_at, wsec, now)
+        # 同组同窗口多条（逐模型）时取最紧张的那条
+        if key not in best or used > best[key].used_pct:
+            best[key] = s
+    return list(best.values())
+
+
+_TEXT_LINE = re.compile(r"(?P<label>[A-Za-z][\w .+/()\-]*?)\s*[:：|│]?\s*(?P<pct>\d{1,3}(?:\.\d+)?)\s*%")
+
+
+def parse_antigravity_text(text: str, now: float | None = None) -> list[Sample]:
+    """兜底：解析 '/usage' 面板的纯文本。默认百分比为剩余额度，行内含 used/已用 时视为已用。"""
+    now = now or time.time()
+    out: dict[str, Sample] = {}
+    group = ""
+    for raw in (text or "").splitlines():
+        line = re.sub(r"[│┃║╭╮╰╯─━═]+", " ", raw).strip()
+        if not line:
+            continue
+        m = _TEXT_LINE.search(line)
+        if not m:
+            if re.search(r"gemini|claude|gpt", line, re.I):
+                group = line
+            continue
+        label = m.group("label").strip()
+        pct = float(m.group("pct"))
+        used = pct if re.search(r"used|已用", line, re.I) else 100 - pct
+        rm = re.search(r"reset\w*\s*(?:in)?\s*(.+)$", line, re.I)
+        resets_at = parse_time(rm.group(1), now) if rm else None
+        gkey, gname = _group_key(label if _group_key(label)[0] in ("gemini", "claude-gpt") else group)
+        wkind, wsec = _window_kind(line, resets_at, now)
+        key = f"{gkey}:{wkind}"
+        if key not in out:
+            out[key] = Sample("antigravity", key, f"{gname} · {WIN_NAMES[wkind]}", used, resets_at, wsec, now)
+    return list(out.values())
+
+
+def _split_cmd(cmd: str) -> list[str]:
+    """拆分命令；Windows 上保留反斜杠路径，并把 .cmd/.bat 包一层 cmd /c。"""
+    if os.name == "nt":
+        argv = [a.strip('"') for a in shlex.split(cmd, posix=False)]
+    else:
+        argv = shlex.split(cmd)
+    if not argv:
+        raise SourceUnavailable("agy 命令为空")
+    exe = shutil.which(argv[0])
+    if not exe:
+        if os.path.isfile(argv[0]):
+            exe = argv[0]
+        else:
+            raise SourceUnavailable(f"未检测到 agy（{argv[0]}）")
+    argv[0] = exe
+    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+        argv = ["cmd", "/c", *argv]
+    return argv
+
+
+async def run_agy(cmd: str, timeout: float = 90, cwd: str | None = None) -> str:
+    env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true", NO_COLOR="1", TERM="dumb")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *_split_cmd(cmd), cwd=cwd, env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as e:
+        raise SourceUnavailable(f"未检测到 agy：{e}") from e
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise RuntimeError(f"agy 超时（{timeout}s）")
+    text = out.decode("utf-8", "replace")
+    if proc.returncode != 0 and not text.strip():
+        raise RuntimeError(f"agy 退出码 {proc.returncode}: {err.decode('utf-8', 'replace')[-500:]}")
+    return text
+
+
+def parse_agy_command_data(obj, now: float | None = None) -> list[Sample]:
+    """agy 1.5+ 的 `agy -p /usage --output-format json`：
+    command.data.groups[].buckets[] = {id, name, window: "5h"|"weekly", remaining_fraction, reset_time}"""
+    now = now or time.time()
+    groups = (((obj or {}).get("command") or {}).get("data") or {}).get("groups") or []
+    out = []
+    for g in groups:
+        gkey, gname = _group_key(g.get("name", ""))
+        for b in g.get("buckets") or []:
+            frac = b.get("remaining_fraction")
+            if frac is None:  # 没有 remaining_fraction 时不能当作用完
+                continue
+            resets_at = parse_time(b.get("reset_time"), now)
+            win = (b.get("window") or "").lower()
+            if win not in ("5h", "weekly"):
+                win, _ = _window_kind(f"{b.get('id', '')} {b.get('name', '')}", resets_at, now)
+            wsec = H5 if win == "5h" else WEEK
+            used = max(0.0, min(100.0, (1 - float(frac)) * 100))
+            out.append(Sample("antigravity", f"{gkey}:{win}", f"{gname} · {WIN_NAMES[win]}", used, resets_at, wsec, now))
+    return out
+
+
+def parse_agy_output(text: str, now: float | None = None) -> list[Sample]:
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text or "")
+    try:
+        samples = parse_agy_command_data(json.loads(text), now)
+        if samples:
+            return samples
+    except (ValueError, AttributeError):
+        pass
+    samples: list[Sample] = []
+    # 1) 整体 JSON；2) stream-json / 混杂输出中逐行 JSON；3) 纯文本
+    try:
+        samples = parse_antigravity(json.loads(text), now)
+    except ValueError:
+        objs = []
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    objs.append(json.loads(line))
+                except ValueError:
+                    pass
+        if objs:
+            samples = parse_antigravity(objs, now)
+    if not samples:
+        try:
+            obj = json.loads(text)
+            # print 模式的 json 输出通常把文本放在某个字符串字段里
+            strings = []
+
+            def collect(n):
+                if isinstance(n, dict):
+                    [collect(v) for v in n.values()]
+                elif isinstance(n, list):
+                    [collect(v) for v in n]
+                elif isinstance(n, str):
+                    strings.append(n)
+            collect(obj)
+            text = "\n".join(strings)
+        except ValueError:
+            pass
+        samples = parse_antigravity_text(text, now)
+    return samples
+
+
+def save_raw_log(log_dir: str, raw: str, now: float, keep_days: float = 30):
+    """把 agy 原始输出按天追加到 log_dir/agy-YYYY-MM-DD.jsonl，供事后分析重置行为；超过 keep_days 的文件删掉。"""
+    os.makedirs(log_dir, exist_ok=True)
+    day = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    with open(os.path.join(log_dir, f"agy-{day}.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": now, "time": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+                            "raw": raw}, ensure_ascii=False) + "\n")
+    for name in os.listdir(log_dir):
+        fp = os.path.join(log_dir, name)
+        if name.startswith("agy-") and name.endswith(".jsonl") and now - os.path.getmtime(fp) > keep_days * 86400:
+            os.remove(fp)
+
+
+def _drop_expired_reset(samples: list[Sample], now: float) -> list[Sample]:
+    """reset_time 已经过去：说明旧周期结束、新周期还没开始计时（例如用完后一直没再用），
+    不能再拿它算理论用量和倒计时，置空交给分析层按“未开始”处理。用量保持接口原值。"""
+    for s in samples:
+        if s.resets_at is not None and s.resets_at <= now:
+            s.resets_at = None
+    return samples
+
+
+async def collect_antigravity(cmd: str, timeout: float = 90, cwd: str | None = None,
+                              raw_log_dir: str | None = None, raw_log_days: float = 30) -> list[Sample]:
+    raw = await run_agy(cmd, timeout, cwd)
+    now = time.time()
+    if raw_log_dir:
+        try:
+            save_raw_log(raw_log_dir, raw, now, raw_log_days)
+        except OSError:
+            pass  # 日志写失败不影响采集
+    samples = _drop_expired_reset(parse_agy_output(raw, now), now)
+    if not samples:
+        raise RuntimeError(f"agy 输出中没有找到额度数据：{raw[:200]}")
+    return samples
+
+
+# ---------------------------------------------------------------- Claude Code
+
+def _claude_token(cred_path: str) -> str:
+    p = os.path.expanduser(cred_path)
+    data = None
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+    elif platform.system() == "Darwin":
+        out = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+                             capture_output=True, text=True, timeout=10)
+        if out.returncode == 0:
+            data = json.loads(out.stdout)
+    if not data:
+        raise SourceUnavailable(f"未找到 Claude Code 凭据：{p}")
+    oauth = data.get("claudeAiOauth") or {}
+    tok = oauth.get("accessToken")
+    if not tok:
+        raise RuntimeError("凭据里没有 accessToken")
+    exp = oauth.get("expiresAt")
+    if exp and exp / 1000 < time.time():
+        raise RuntimeError("Claude Code token 已过期，在服务器上运行一次 claude 刷新")
+    return tok
+
+
+def _fetch_claude(cred_path: str) -> list[Sample]:
+    req = urllib.request.Request(
+        "https://api.anthropic.com/api/oauth/usage",
+        headers={
+            "Authorization": f"Bearer {_claude_token(cred_path)}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "Content-Type": "application/json",
+            "User-Agent": "astrbot-usage-plugin",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.load(r)
+    now = time.time()
+    out = []
+    names = {"five_hour": ("5h", H5), "seven_day": ("weekly", WEEK)}
+    for k, v in data.items():
+        if not isinstance(v, dict) or v.get("utilization") is None:
+            continue
+        if k in names:
+            wk, ws = names[k]
+            label = f"Claude · {WIN_NAMES[wk]}"
+        elif k.startswith("seven_day_"):
+            wk, ws = k.replace("seven_day_", "weekly-"), WEEK
+            label = f"Claude · {wk}"
+        else:
+            continue
+        out.append(Sample("claude", wk, label, float(v["utilization"]), parse_time(v.get("resets_at"), now), ws, now))
+    return out
+
+
+async def collect_claude(cred_path: str) -> list[Sample]:
+    return await asyncio.to_thread(_fetch_claude, cred_path)
+
+
+# ---------------------------------------------------------------- Codex
+
+def _fetch_codex(codex_home: str) -> list[Sample]:
+    root = os.path.join(os.path.expanduser(codex_home), "sessions")
+    if not os.path.isdir(root):
+        raise SourceUnavailable(f"未找到 Codex 会话目录：{root}")
+    files = []
+    for dp, _, fns in os.walk(root):
+        files += [os.path.join(dp, f) for f in fns if f.endswith(".jsonl")]
+    files.sort(key=os.path.getmtime, reverse=True)
+    now = time.time()
+    for fp in files[:5]:
+        with open(fp, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        for line in reversed(lines):
+            if '"rate_limits"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            rl = _find_key(obj, "rate_limits")
+            if not rl:
+                continue
+            out = []
+            for slot in ("primary", "secondary"):
+                v = rl.get(slot)
+                if not v:
+                    continue
+                wsec = int(v.get("window_minutes", 0)) * 60 or (H5 if slot == "primary" else WEEK)
+                wk = "5h" if wsec <= H5 else "weekly"
+                resets_at = parse_time(v.get("resets_at"), now)
+                if resets_at is None and v.get("resets_in_seconds") is not None:
+                    resets_at = now + float(v["resets_in_seconds"])
+                used = float(v.get("used_percent", 0))
+                if resets_at and resets_at < now:  # 日志是上次使用时的，窗口已重置
+                    used, resets_at = 0.0, None
+                out.append(Sample("codex", wk, f"Codex · {WIN_NAMES[wk]}", used, resets_at, wsec, now))
+            if out:
+                return out
+    raise RuntimeError("没有在 Codex 会话日志里找到 rate_limits（需要先用过一次 Codex）")
+
+
+def _find_key(obj, key):
+    if isinstance(obj, dict):
+        if isinstance(obj.get(key), dict):
+            return obj[key]
+        for v in obj.values():
+            r = _find_key(v, key)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_key(v, key)
+            if r:
+                return r
+    return None
+
+
+async def collect_codex(codex_home: str) -> list[Sample]:
+    return await asyncio.to_thread(_fetch_codex, codex_home)

@@ -1,0 +1,8 @@
+name: astrbot_plugin_ai_usage
+display_name: AI 额度监控
+desc: 定时采集 Antigravity / Claude Code / Codex 剩余额度，发送 /usage 查看图表
+short_desc: /usage 查看 AI 工具剩余额度
+version: 0.1.0
+author: LKY
+repo: ""
+astrbot_version: ">=4.9.2"

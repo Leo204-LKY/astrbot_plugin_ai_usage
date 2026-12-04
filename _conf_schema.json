@@ -1,0 +1,81 @@
+{
+  "allowed_users": {
+    "description": "允许使用 /usage 的用户",
+    "type": "list",
+    "default": [],
+    "hint": "填 QQ 号，每行一个；留空则所有人都能用"
+  },
+  "deny_message": {
+    "description": "无权限时的回复",
+    "type": "string",
+    "default": "",
+    "hint": "留空则不回复"
+  },
+  "interval_minutes": {
+    "description": "采集间隔（分钟）",
+    "type": "int",
+    "default": 30
+  },
+  "enable_antigravity": {
+    "description": "采集 Antigravity",
+    "type": "bool",
+    "default": true
+  },
+  "agy_command": {
+    "description": "获取 Antigravity 额度的命令",
+    "type": "string",
+    "default": "agy -p /usage --output-format json",
+    "hint": "agy 不在 PATH 里时写绝对路径，Windows 例如 C:\\Users\\you\\AppData\\Local\\Programs\\agy\\agy.exe -p /usage --output-format json"
+  },
+  "agy_timeout": {
+    "description": "agy 命令超时（秒）",
+    "type": "int",
+    "default": 90
+  },
+  "keep_raw_log": {
+    "description": "保存 agy 原始输出",
+    "type": "bool",
+    "default": true,
+    "hint": "按天写到插件数据目录的 raw/agy-YYYY-MM-DD.jsonl，用于排查额度重置等问题"
+  },
+  "raw_log_days": {
+    "description": "原始输出保留天数",
+    "type": "int",
+    "default": 30
+  },
+  "enable_claude": {
+    "description": "采集 Claude Code",
+    "type": "bool",
+    "default": false
+  },
+  "claude_credentials_path": {
+    "description": "Claude Code 凭据文件",
+    "type": "string",
+    "default": "~/.claude/.credentials.json"
+  },
+  "enable_codex": {
+    "description": "采集 Codex（读取会话日志，只反映最近一次使用 Codex 时的额度）",
+    "type": "bool",
+    "default": false
+  },
+  "codex_home": {
+    "description": "Codex 目录",
+    "type": "string",
+    "default": "~/.codex"
+  },
+  "rate_lookback_hours": {
+    "description": "估算当前使用速率时回看的小时数",
+    "type": "float",
+    "default": 3
+  },
+  "timezone": {
+    "description": "显示时区",
+    "type": "string",
+    "default": "Asia/Shanghai"
+  },
+  "retention_days": {
+    "description": "数据保留天数",
+    "type": "int",
+    "default": 8
+  }
+}
