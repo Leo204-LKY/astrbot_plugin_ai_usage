@@ -48,7 +48,7 @@ class Analysis:
     cur: object               # 当前周期的最后一个采样
     ideal: float | None       # 理论应已用 %
     rate: float | None        # %/小时
-    rate_src: str             # "recent" / "window"
+    rate_src: str             # "blend" / "window"
     eta: float | None         # 预计耗尽时间（epoch），None 表示重置前不会耗尽或无法估计
     idle: bool = False        # 周期还没开始计时（用完后没再用 / 从未用过），没有理论值和倒计时
     early_reset: bool = False # 上一周期是否提前重置（>1h before scheduled resets_at）
@@ -188,7 +188,7 @@ def find_prev_cycle(series: list, cycle_sec: float, now: float) -> PrevCycle | N
     return None
 
 
-def analyze(series: list, now: float, lookback_h: float = 3) -> Analysis:
+def analyze(series: list, now: float, lookback_h: float = 24) -> Analysis:
     segs = segments(series)
     raw_seg = segs[-1]
     seg = settle_segment(raw_seg)
@@ -208,21 +208,45 @@ def analyze(series: list, now: float, lookback_h: float = 3) -> Analysis:
     ideal = rate = eta = None
     src = ""
     start = cur.resets_at - cur.window_sec if cur.resets_at else None
+    elapsed_h = (now - start) / 3600 if start is not None else 0.0
     if start is not None:
         ideal = max(0.0, min(100.0, (now - start) / cur.window_sec * 100))
-    # 当前周期内、最近 lookback 小时的点做线性回归（滚动空闲点已在 segments 中剥离）
-    pts = [s for s in seg if s.ts >= now - lookback_h * 3600 and not _is_rolling_idle_point(s)]
-    if len(pts) >= 3 and pts[-1].ts - pts[0].ts >= 1800:
-        n = len(pts)
-        mx = sum(p.ts for p in pts) / n
-        my = sum(p.used_pct for p in pts) / n
-        sxx = sum((p.ts - mx) ** 2 for p in pts)
-        if sxx > 0:
-            rate = sum((p.ts - mx) * (p.used_pct - my) for p in pts) / sxx * 3600
-            src = "recent"
-    if rate is None and start is not None and now - start > 600:
-        rate = cur.used_pct / ((now - start) / 3600)  # 窗口内平均速率
-        src = "window"
+
+    if start is not None and elapsed_h > 0:
+        if cur.window_sec <= 6 * 3600:
+            # 短窗口（如 5h）：保留窗口均速估计，前 10 分钟冷启动不估算
+            if elapsed_h > 10 / 60:
+                rate = cur.used_pct / elapsed_h
+                src = "window"
+        elif elapsed_h >= 6.0:
+            # 多日周期（如周/月）：前 6h 冷启动不估算，避免开局尖峰抖动
+            r_cycle = cur.used_pct / elapsed_h
+            window_h = cur.window_sec / 3600
+            base_lb = float(lookback_h or 24)
+            if cur.window_sec <= 8 * 86400:
+                recent_h = min(window_h, base_lb)
+            else:
+                recent_h = min(window_h, max(base_lb, window_h * 0.15))
+
+            r_recent = None
+            if recent_h > 0 and elapsed_h >= recent_h:
+                t_cut = now - recent_h * 3600
+                u_at_cut = None
+                for s in seg:
+                    if s.ts <= t_cut:
+                        u_at_cut = s.used_pct
+                if u_at_cut is None and seg and (seg[0].ts - start) <= 3600:
+                    u_at_cut = seg[0].used_pct
+                if u_at_cut is not None:
+                    r_recent = max(0.0, (cur.used_pct - u_at_cut) / recent_h)
+
+            if r_recent is not None:
+                rate = 0.7 * r_cycle + 0.3 * r_recent
+                src = "blend"
+            else:
+                rate = r_cycle
+                src = "window"
+
     if rate and rate > 0.01:
         t = now + (100 - cur.used_pct) / rate * 3600
         if cur.resets_at is None or t < cur.resets_at:
@@ -357,7 +381,7 @@ def load_icon_image(icon: str | Path, target_pt: float):
     return OffsetImage(arr, zoom=zoom, dpi_cor=True, interpolation="antialiased"), width_pt
 
 
-def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: float = 3) -> bool:
+def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: float = 24) -> bool:
     """在一个 Axes 上画「理论 vs 实际」预测曲线。series 为空时只画空的坐标轴。"""
     import matplotlib.dates as mdates
     from matplotlib.ticker import FuncFormatter, MaxNLocator, NullFormatter

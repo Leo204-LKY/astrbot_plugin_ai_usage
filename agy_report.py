@@ -206,7 +206,7 @@ def _draw_group(fig, ax, store_series, group, now, tz, lookback_h, days,
 
 
 def render_chart(store_series: dict[tuple[str, str], list[Sample]], now: float, tz, out_path: str,
-                 lookback_h: float = 3, days: float = 7) -> str | None:
+                 lookback_h: float = 24, days: float = 7) -> str | None:
     """所有模型组竖向拼成一张适合手机竖屏的图。
     左轴：每周已用（折线）+ 理论已用（白线）；右轴：每个采集间隔的消耗（柱）；红色竖虚线：每周重置。"""
     groups = [g for g in GROUPS

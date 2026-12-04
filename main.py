@@ -26,7 +26,7 @@ PLUGIN_NAME = "astrbot_plugin_ai_usage"
     PLUGIN_NAME,
     "likey",
     "AI 额度监控与查询：/agy（含 Claude Code）、/qwen、/codex",
-    "0.5.2",
+    "1.0.0",
 )
 class UsagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -394,7 +394,7 @@ class UsagePlugin(Star):
         await self._agy_collect_all(min_gap=180)
         now = time.time()
         tz = qwen_report._tz(str(self.config.get("timezone", "Asia/Shanghai") or "Asia/Shanghai"))
-        lookback = float(self.config.get("agy_rate_lookback_hours", 3) or 3)
+        lookback = float(self.config.get("agy_rate_lookback_hours", 24) or 24)
         series = self.store.since(0, providers=("antigravity", "claude"))
         analyses = agy_report.build_analyses(series, now, lookback)
 
@@ -496,7 +496,7 @@ class UsagePlugin(Star):
                 snapshot = await self._codex_collect_once(force=force)
                 now = time.time()
                 tz = qwen_report._tz(str(self.config.get("timezone", "Asia/Shanghai") or "Asia/Shanghai"))
-                lookback = float(self.config.get("codex_rate_lookback_hours", 3) or 3)
+                lookback = float(self.config.get("codex_rate_lookback_hours", 24) or 24)
                 series = self.store.since(0, providers=("codex",))
                 text = codex_report.summary_text(snapshot, series, now, tz, lookback, compact=False)
                 if bool(self.config.get("enable_image_card", True)):

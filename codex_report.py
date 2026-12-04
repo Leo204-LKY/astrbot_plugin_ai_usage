@@ -33,7 +33,7 @@ def _reset(reset_at: float | None, now: float) -> str:
     return fmt_dur(reset_at - now) if reset_at > now else '已到点'
 
 
-def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookback_h: float = 3,
+def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookback_h: float = 24,
                  compact: bool = False) -> str:
     if compact:
         lines = [f'📊 Codex · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}']
@@ -105,7 +105,7 @@ def _subtitle_line(label: str, status, now: float, tail: str = '') -> str:
 
 
 def render_chart(snapshot: CodexSnapshot, stored: Series, now: float, tz, out_path: str | Path,
-                 lookback_h: float = 3) -> str | None:
+                 lookback_h: float = 24) -> str | None:
     candidates = [(_series(account, 'weekly', stored), _series(account, '5h', stored), index, account.plan)
                   for index, account in enumerate(snapshot.accounts, 1)]
     if not candidates:

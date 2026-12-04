@@ -69,9 +69,10 @@
     "hint": "攒采样点用，出图需要历史数据；发 /agy 时也会按 3 分钟间隔补采"
   },
   "agy_rate_lookback_hours": {
-    "description": "估算反重力当前使用速率时回看的小时数",
+    "description": "反重力混合预测的近期平滑窗口（小时）",
     "type": "float",
-    "default": 3
+    "default": 24,
+    "hint": "默认 24 小时；与整周期均速按 7:3 混合预测，降低短时突发和夜间停用带来的预测抖动"
   },
   "agy_retention_days": {
     "description": "反重力 / Claude Code 采样数据保留天数",
@@ -208,8 +209,9 @@
     "default": 30
   },
   "codex_rate_lookback_hours": {
-    "description": "Codex 额度使用速率回看时长（小时）",
+    "description": "Codex 混合预测的近期平滑窗口（小时）",
     "type": "float",
-    "default": 3
+    "default": 24,
+    "hint": "默认 24 小时；与整周期均速按 7:3 混合预测，降低短时突发和夜间停用带来的预测抖动"
   }
 }
