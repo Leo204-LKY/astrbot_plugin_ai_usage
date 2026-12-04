@@ -1,0 +1,153 @@
+"""分析（理论用量、耗尽预测）+ 文字摘要 + 图表排版。
+
+曲线本体在 pace.py（/agy 和 /qwen 共用同一套画法），这里只做 agy 侧的事：
+按模型组取序列、整理文字摘要、把各组的图竖着拼成一张手机竖屏图。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from .agy_collectors import WEEK, Sample
+from .pace import (
+    BG,
+    CJK_FONTS,
+    Analysis,
+    PanelSpec,
+    analyze,
+    draw_panel,
+    fmt_dur as _fmt_dur,
+    weekday_label as _wd,
+)
+
+PROVIDER_NAMES = {"antigravity": "Antigravity", "claude": "Claude Code", "codex": "Codex"}
+PROVIDER_ORDER = ["antigravity", "claude", "codex"]
+
+BIN_SEC = 2 * 3600                                # 柱状图每根柱代表的时长
+GROUPS = {  # key -> (标题, 主色)
+    "gemini": ("Gemini 模型", "#4f8cff"),
+    "claude-gpt": ("Claude / GPT 模型", "#d97757"),
+}
+
+
+# ---------------------------------------------------------------- 文字
+
+
+def summary_text(analyses: dict[str, list[Analysis]], errors: dict[str, str], now: float, tz,
+                 skipped: dict[str, str] | None = None) -> str:
+    skipped = skipped or {}
+    lines = [f"📊 AI 额度 · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}"]
+    for p in PROVIDER_ORDER:
+        if p not in analyses and p not in errors and p not in skipped:
+            continue
+        lines.append(f"\n【{PROVIDER_NAMES[p]}】")
+        if p in skipped and p not in analyses:
+            lines.append(f"ℹ️ {skipped[p]}，已跳过")
+        if p in errors:
+            lines.append(f"⚠️ 采集失败：{errors[p]}")
+        for a in analyses.get(p, []):
+            c = a.cur
+            parts = [f"{c.label.split(' · ', 1)[-1] if p != 'antigravity' else c.label}：剩 {100 - c.used_pct:.0f}%"]
+            if a.idle:
+                parts.append("⏸未开始（首次使用后开始计时）")
+                lines.append(" | ".join(parts))
+                continue
+            if a.ideal is not None:
+                diff = c.used_pct - a.ideal
+                flag = "🔴" if diff > 10 else "🟡" if diff > 0 else "🟢"
+                parts.append(f"{flag}理论 {a.ideal:.0f}% / 实际 {c.used_pct:.0f}%")
+            if c.resets_at:
+                parts.append(f"{_fmt_dur(c.resets_at - now)}后重置")
+            if c.used_pct >= 99.5:
+                parts.append("❌已用完")
+            elif a.eta:
+                eh = datetime.fromtimestamp(round(a.eta / 3600) * 3600, tz)
+                parts.append(f"⏳预计{_wd(eh)}{eh:%H}:00耗尽")
+            elif a.rate is not None and c.resets_at:
+                parts.append("重置前用不完")
+            lines.append(" | ".join(parts))
+    if len(lines) == 1:
+        lines.append("暂无额度数据（没有启用任何数据源）")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 图表
+
+
+def build_analyses(store_series, now, lookback_h, max_age=6 * 3600) -> dict[str, list[Analysis]]:
+    out: dict[str, list[Analysis]] = {}
+    for (p, w), series in sorted(store_series.items()):
+        if not series or now - series[-1].ts > max_age:  # 太久没采到的窗口不显示
+            continue
+        out.setdefault(p, []).append(analyze(series, now, lookback_h))
+    for p in out:
+        out[p].sort(key=lambda a: (0 if a.cur.window.startswith("gemini") else 1, a.cur.window_sec))
+    return out
+
+
+def _subtitle(a5: Analysis | None, aw: Analysis | None, now: float) -> list[str]:
+    """标题下面那两行灰字：每周一行、5小时一行。"""
+    lines = []
+    if aw:
+        c = aw.cur
+        s = f"每周  剩余 {100 - c.used_pct:.0f}%"
+        if aw.idle:
+            s += "  ·  未开始（首次使用后开始计时）"
+        elif aw.ideal is not None:
+            s += f"  ·  理论应用 {aw.ideal:.0f}% / 实际 {c.used_pct:.0f}%"
+        lines.append(s)
+    if a5:
+        c = a5.cur
+        s = f"5小时  剩余 {100 - c.used_pct:.0f}%"
+        if a5.idle:
+            s += "  ·  未开始（首次使用后开始计时）"
+        elif c.resets_at:
+            s += f"  ·  {_fmt_dur(c.resets_at - now)}后重置"
+        lines.append(s)
+    return lines
+
+
+def _draw_group(fig, ax, store_series, group, now, tz, lookback_h, days) -> bool:
+    s5 = store_series.get(("antigravity", f"{group}:5h"), [])
+    sw = store_series.get(("antigravity", f"{group}:weekly"), [])
+    if not s5 and not sw:
+        return False
+    title, color = GROUPS.get(group, (group, "#4f8cff"))
+    a5 = analyze(s5, now, lookback_h) if s5 else None
+    aw = analyze(sw, now, lookback_h) if sw else None
+    spec = PanelSpec(
+        title=f"Antigravity · {title}",
+        subtitle=_subtitle(a5, aw, now),
+        color=color,
+        cycle_sec=WEEK,
+        bin_sec=BIN_SEC,
+        span_days=days,
+    )
+    return draw_panel(ax, sw, spec, now, tz, lookback_h)
+
+
+def render_chart(store_series: dict[tuple[str, str], list[Sample]], now: float, tz, out_path: str,
+                 lookback_h: float = 3, days: float = 7) -> str | None:
+    """所有模型组竖向拼成一张适合手机竖屏的图。
+    左轴：每周已用（折线）+ 理论已用（白线）；右轴：每个采集间隔的消耗（柱）；红色竖虚线：每周重置。"""
+    groups = [g for g in GROUPS
+              if store_series.get(("antigravity", f"{g}:weekly")) or store_series.get(("antigravity", f"{g}:5h"))]
+    if not groups:  # 没有 Antigravity 数据（例如没装 agy）就不出图
+        return None
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams["font.sans-serif"] = CJK_FONTS
+    plt.rcParams["axes.unicode_minus"] = False
+    n = len(groups)
+    axes_h, head, foot, gap = 3.0, 1.25, 0.4, 1.65  # 英寸：图高、顶部标题区、底部、两图之间
+    height = n * axes_h + head + foot + (n - 1) * gap
+    fig, axes = plt.subplots(n, 1, figsize=(7.2, height), facecolor=BG, squeeze=False)
+    for ax, g in zip(axes[:, 0], groups):
+        _draw_group(fig, ax, store_series, g, now, tz, lookback_h, days)
+    fig.subplots_adjust(left=0.085, right=0.915, top=1 - head / height, bottom=foot / height,
+                        hspace=gap / axes_h)
+    fig.savefig(out_path, dpi=150, facecolor=BG)
+    plt.close(fig)
+    return out_path

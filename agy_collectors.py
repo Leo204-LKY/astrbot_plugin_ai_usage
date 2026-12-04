@@ -228,6 +228,7 @@ async def run_agy(cmd: str, timeout: float = 90, cwd: str | None = None) -> str:
             *_split_cmd(cmd), cwd=cwd, env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except FileNotFoundError as e:
         raise SourceUnavailable(f"未检测到 agy：{e}") from e

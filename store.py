@@ -4,10 +4,12 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .collectors import Sample
+from .agy_collectors import Sample
 
 
 class Store:
+    """采样库（antigravity / claude / qwen / codex 共用一张表，用 provider 字段区分来源）。"""
+
     def __init__(self, path: str | Path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), check_same_thread=False)
@@ -26,11 +28,16 @@ class Store:
         )
         self.db.commit()
 
-    def since(self, t0: float) -> dict[tuple[str, str], list[Sample]]:
-        rows = self.db.execute(
-            "SELECT ts, provider, window, label, used, resets_at, window_sec FROM samples "
-            "WHERE ts >= ? ORDER BY ts", (t0,)
-        ).fetchall()
+    def since(self, t0: float, providers: tuple[str, ...] | None = None) -> dict[tuple[str, str], list[Sample]]:
+        """取 t0 之后的采样；providers 给定时只取这些来源，免得两边串味。"""
+        sql = ("SELECT ts, provider, window, label, used, resets_at, window_sec FROM samples "
+               "WHERE ts >= ?")
+        args: list = [t0]
+        if providers:
+            sql += " AND provider IN (%s)" % ",".join("?" * len(providers))
+            args += list(providers)
+        sql += " ORDER BY ts"
+        rows = self.db.execute(sql, args).fetchall()
         out: dict[tuple[str, str], list[Sample]] = {}
         for ts, p, w, l, u, r, ws in rows:
             out.setdefault((p, w), []).append(Sample(p, w, l, u, r, ws, ts))
@@ -40,6 +47,11 @@ class Store:
         r = self.db.execute("SELECT MAX(ts) FROM samples WHERE provider=?", (provider,)).fetchone()
         return r[0] or 0.0
 
-    def prune(self, keep_days: float):
-        self.db.execute("DELETE FROM samples WHERE ts < ?", (time.time() - keep_days * 86400,))
+    def prune(self, keep_days: float, providers: tuple[str, ...] | None = None):
+        sql = "DELETE FROM samples WHERE ts < ?"
+        args: list = [time.time() - keep_days * 86400]
+        if providers:
+            sql += " AND provider IN (%s)" % ",".join("?" * len(providers))
+            args += list(providers)
+        self.db.execute(sql, args)
         self.db.commit()

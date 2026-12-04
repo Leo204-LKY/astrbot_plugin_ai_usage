@@ -1,36 +1,39 @@
 # astrbot_plugin_ai_usage
 
-定时采集 Antigravity 的 5 小时和每周剩余额度。在 QQ 发送 `/usage`（别名：`/额度`、`/quota`），会回复一段文字摘要，以及一张适合手机竖屏查看的图：上面是 Gemini 模型，下面是 Claude / GPT 模型。
+定时采集并查询多平台 AI 剩余额度，发送指令回复文字摘要与手机竖屏图表：
 
-每个模型组的图表包含：
-- 左轴（0–100%）：折线是每周已用，白线是每周理论已用（从上次重置线性涨到 100%），虚线按当前速率往后推，红色 X 标出预计耗尽的时间
-- 右轴：柱是每个采集间隔里新消耗的每周额度
-- 红色竖虚线：每周额度的上次重置和下次重置
-
-## 安装（Windows 服务器）
-
-1. 把整个文件夹复制到 AstrBot 的 `data\plugins\` 下，重启 AstrBot 或在 WebUI 里重载插件（会自动安装 `matplotlib` 和 `tzdata`）。
-2. 用 **运行 AstrBot 的同一个 Windows 用户** 登录 agy，并确认下面这条命令能输出 JSON：
-   ```
-   agy -p /usage --output-format json
-   ```
-   如果 AstrBot 找不到 agy（例如作为服务运行，PATH 不同），在插件配置的 `agy_command` 里写 agy.exe 的完整路径。
-3. 图片通过本地路径发送，QQ 协议端（NapCat 等）需要和 AstrBot 在同一台机器上。
-
-## 权限和容错
-
-- 在插件配置的 `allowed_users` 里填 QQ 号，只有这些用户能用 `/usage`；留空则所有人可用。不在列表里的用户会被忽略；`deny_message` 不为空时会回复这段文字。
-- 服务器上没装 agy、没有 Claude 凭据或 Codex 目录时，对应来源会被跳过，日志只记一次 info，`/usage` 的摘要里显示「已跳过」，不报错。
-
-## 其他数据源（默认关闭）
-
-| 来源 | 方式 | 说明 |
+| 指令 | 别名 | 说明 |
 |---|---|---|
-| Claude Code | 读 `~/.claude/.credentials.json`，请求 `api.anthropic.com/api/oauth/usage` | token 过期时需要在服务器上运行一次 `claude` 刷新 |
-| Codex | 读 `~/.codex/sessions` 里最新的 `rate_limits` | 只反映最近一次使用 Codex 时的额度 |
+| `/agy` | — | 查询 Antigravity（Gemini / Claude+GPT）5 小时与每周额度及趋势图；开启 `enable_claude` 后同步附带 Claude Code 摘要 |
+| `/qwen` | `/qw`、`/qwen额度` | 查询千问 Token Plan 额度、预估可跑 Token 与月度消耗曲线；发 `/qwen 刷新` 强制重查 |
+| `/codex` | `/cx`、`/codex额度` | 查询 Codex 5 小时/每周额度与生图窗口；优先在线接口，不可用时自动回退本地 `~/.codex/sessions` 日志；发 `/codex 刷新` 强制重查 |
 
-开启后只出现在文字摘要里，不出图。
+图表沿用 `v0.1.0` 绘图风格：
+- 左轴（0–100%）：阶梯折线为实际已用，白线为理论匀速已用（红/绿填充表示超前或有余量），虚线按近期速率预测，红色 X 标出预计耗尽时间
+- 右轴：柱状图表示固定时间窗内的新增消耗
+- 红色竖虚线：周期上次/下次重置时间
 
-数据存放在 `data/plugin_data/astrbot_plugin_ai_usage/usage.db`（SQLite），默认保留 8 天。
+## 模块结构
 
-agy 每次的原始输出按天追加到同目录的 `raw/agy-YYYY-MM-DD.jsonl`（每行 `{ts, time, raw}`），默认保留 30 天，用于排查额度重置等问题；可在配置里关闭（`keep_raw_log`）。
+- 公共层：`store.py`（SQLite 多来源采样库）、`pace.py`（理论 vs 实际预测曲线引擎）、`gate.py`（白名单门禁）
+- Antigravity & Claude：`agy_collectors.py`、`agy_report.py`
+- 千问：`qwen_collectors.py`、`qwen_report.py`、`qwen_estimate.py`
+- Codex：`codex_collectors.py`、`codex_report.py`
+
+## 安装
+
+1. 将整个文件夹放入 AstrBot 的 `data/plugins/`，重启或在 WebUI 中重载插件（自动安装 `matplotlib`、`aiohttp`、`tzdata`）。
+2. 按需配置各数据源：
+   - **Antigravity**：使用运行 AstrBot 的同一用户登录 `agy`，确保 `agy -p /usage --output-format json` 可输出 JSON（找不到时在 `agy_command` 中填绝对路径）。原始输出默认按天保存在 `data/plugin_data/astrbot_plugin_ai_usage/raw/agy-YYYY-MM-DD.jsonl`（可通过 `keep_raw_log` 开关）。
+   - **Claude Code**（默认关闭）：开启 `enable_claude`，读取 `~/.claude/.credentials.json`。
+   - **千问 Token Plan**：安装并登录 `qianwen` CLI（便携版可配置 `qianwen_command` 与 `node_dir`）。
+   - **Codex**：配置 `codex_auth_dir`（默认 `./cliproxyapi/auth`）与可选 `codex_proxy_url` 进行在线查询；无在线账号或在线失败时自动回退读取 `codex_home`（默认 `~/.codex`）下的会话日志。
+3. 图片通过本地路径发送，QQ 协议端（NapCat 等）需与 AstrBot 在同一台机器上。
+
+## 权限与防误触
+
+- 开启 `require_command_prefix`（默认开启）时，私聊里直接发送裸词 `agy`/`qwen`/`codex` 不会触发指令，需带 `/`、`／`、`!` 前缀或 `@`/引用。
+- `/agy` 复用 `astrbot_plugin_antigravity` 的白名单语义（admins ∪ members，私聊仅限 admin）。
+- `/qwen` 与 `/codex` 使用独立白名单（`admin_ids` + `whitelist_file`，默认 `data/plugin_data/astrbot_plugin_ai_usage/work_whitelist.json`）；`/qwen` 可通过 `whitelist_source` 切换 `own` / `antigravity` / `off`。
+
+数据统一存放在 `data/plugin_data/astrbot_plugin_ai_usage/usage.db`（SQLite），按 `provider` 独立保留与清理。
