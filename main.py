@@ -5,6 +5,7 @@
 /codex  Codex 5 小时、每周额度和生图窗口（支持本地会话离线兜底），带图卡。
 """
 import asyncio
+from collections.abc import Mapping
 import time
 from pathlib import Path
 
@@ -26,7 +27,7 @@ PLUGIN_NAME = "astrbot_plugin_ai_usage"
     PLUGIN_NAME,
     "likey",
     "AI 额度监控与查询：/agy（含 Claude Code）、/qwen、/codex",
-    "1.0.0",
+    "1.0.1",
 )
 class UsagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -42,39 +43,47 @@ class UsagePlugin(Star):
         # Codex 采集器（在线 API 优先，失败/无配置时回退本地会话日志）
         self._codex = CodexCollector(
             self.data_dir / "codex_image_limit.json",
-            cache_seconds=int(config.get("codex_cache_seconds", CACHE_SECONDS)),
-            auth_dir=str(config.get("codex_auth_dir", "") or ""),
-            proxy_url=str(config.get("codex_proxy_url", "") or ""),
-            codex_home=str(config.get("codex_home", "~/.codex") or "~/.codex"),
+            cache_seconds=int(self._cfg("codex", "codex_cache_seconds", CACHE_SECONDS)),
+            auth_dir=str(self._cfg("codex", "codex_auth_dir", "") or ""),
+            proxy_url=str(self._cfg("codex", "codex_proxy_url", "") or ""),
+            codex_home=str(self._cfg("codex", "codex_home", "~/.codex") or "~/.codex"),
         )
 
         # 千问部分：结果缓存
         self._cache: tuple[float, dict] | None = None
         self._lock = asyncio.Lock()
+        self._disabled_notified: set[str] = set()
 
         # 反重力 + Claude Code 部分：后台采集
         self._agy_errors: dict[str, str] = {}
         self._agy_skipped: dict[str, str] = {}
         self._agy_lock = asyncio.Lock()
         self._agy_task: asyncio.Task | None = None
-        if bool(self.config.get("agy_enable", True)) or bool(self.config.get("enable_claude", False)):
+        if bool(self._cfg("antigravity", "agy_enable", False)) or bool(self._cfg("claude", "enable_claude", False)):
             self._agy_task = asyncio.create_task(self._agy_loop())
 
         # Codex 部分：后台采集
         self._codex_lock = asyncio.Lock()
         self._codex_card_lock = asyncio.Lock()
         self._codex_task: asyncio.Task | None = None
-        if bool(config.get("codex_enable", True)) and bool(config.get("codex_auto_collect", True)):
+        if bool(self._cfg("codex", "codex_enable", False)) and bool(self._cfg("codex", "codex_auto_collect", True)):
             self._codex_task = asyncio.create_task(self._codex_loop())
 
         # 千问部分：后台定时采集（CLI 没有历史序列，曲线只能靠插件自己攒采样）
         self._qwen_task: asyncio.Task | None = None
         self._qwen_last_error = ""
         self._qwen_no_cli_logged = False
-        if bool(self.config.get("qwen_auto_collect", True)):
+        if bool(self._cfg("qwen", "qwen_enable", False)) and bool(self._cfg("qwen", "qwen_auto_collect", True)):
             self._qwen_task = asyncio.create_task(self._qwen_loop())
 
     # ------------------------------------------------------------ 公共
+
+    def _cfg(self, section: str, key: str, default=None):
+        """优先读取分组配置 self.config[section][key]，兼容旧版扁平配置 self.config[key]。"""
+        sec = self.config.get(section)
+        if isinstance(sec, Mapping) and key in sec:
+            return sec[key]
+        return self.config.get(key, default)
 
     def _has_explicit_prefix(self, event: AstrMessageEvent) -> bool:
         """这次唤醒是不是「带指令前缀」或「@/引用」，而不是私聊里光秃秃一句裸词。"""
@@ -105,30 +114,41 @@ class UsagePlugin(Star):
     async def _deny(self, event: AstrMessageEvent, tag: str, reason: str) -> None:
         """白名单外：默认静默不回，并 stop_event 挡住后面的 LLM。"""
         event.stop_event()
-        deny = str(self.config.get("deny_message", "") or "")
+        deny = str(self._cfg("access", "deny_message", "") or "")
         if deny:
             try:
                 await event.send(event.plain_result(deny))
             except Exception as e:
                 logger.warning(f"[{tag}] 拒绝提示发送失败: {e}")
 
+    async def _notify_disabled_once(self, event: AstrMessageEvent, tag: str, msg: str) -> None:
+        """模块未启用时仅首次提醒，后续静默忽略并 stop_event。"""
+        event.stop_event()
+        if tag in self._disabled_notified:
+            return
+        self._disabled_notified.add(tag)
+        try:
+            await event.send(event.plain_result(msg))
+        except Exception as e:
+            logger.warning(f"[{tag}] 未启用提示发送失败: {e}")
+
     # ------------------------------------------------------------ 千问 /qwen
 
     def _qwen_settings(self) -> dict:
         return {
-            "estimate_cache_hit": self.config.get("estimate_cache_hit", 0.93),
-            "estimate_output_ratio": self.config.get("estimate_output_ratio", 0.008),
-            "estimate_model": self.config.get("estimate_model", "qwen4-max"),
+            "estimate_cache_hit": self._cfg("qwen", "estimate_cache_hit", 0.93),
+            "estimate_output_ratio": self._cfg("qwen", "estimate_output_ratio", 0.008),
+            "estimate_model": self._cfg("qwen", "estimate_model", "qwen4-max"),
         }
 
     async def _qwen_result(self, force: bool = False) -> dict:
-        ttl = max(0.0, float(self.config.get("cache_seconds", 120) or 0))
+        ttl = max(0.0, float(self._cfg("qwen", "cache_seconds", 120) or 0))
         if not force and self._cache and time.time() - self._cache[0] < ttl:
             return self._cache[1]
         async with self._lock:
             if not force and self._cache and time.time() - self._cache[0] < ttl:
                 return self._cache[1]
-            configured = str(self.config.get("qianwen_command", "") or "")
+            configured = str(self._cfg("qwen", "qianwen_command", "") or "")
             cli = qwen_collectors.resolve_cli(configured)
             if not cli:
                 logger.warning("[qwen] 没有找到 qianwen CLI，返回安装/登录指引")
@@ -137,10 +157,10 @@ class UsagePlugin(Star):
                 try:
                     result = await qwen_collectors.collect(
                         cli,
-                        timeout=float(self.config.get("cli_timeout", 60) or 60),
-                        period=str(self.config.get("period", "month") or "month"),
-                        node_dir=str(self.config.get("node_dir", "") or ""),
-                        model_id=str(self.config.get("estimate_model", "qwen4-max") or "qwen4-max"),
+                        timeout=float(self._cfg("qwen", "cli_timeout", 60) or 60),
+                        period=str(self._cfg("qwen", "period", "month") or "month"),
+                        node_dir=str(self._cfg("qwen", "node_dir", "") or ""),
+                        model_id=str(self._cfg("qwen", "estimate_model", "qwen4-max") or "qwen4-max"),
                     )
                 except Exception as e:
                     logger.error(f"[qwen] 采集异常: {e}")
@@ -159,7 +179,7 @@ class UsagePlugin(Star):
                 return
             self.store.add([sample])
             self.store.prune(
-                float(self.config.get("qwen_retention_days", 45) or 45),
+                float(self._cfg("qwen", "qwen_retention_days", 45) or 45),
                 providers=("qwen",),
             )
         except Exception as e:
@@ -170,7 +190,7 @@ class UsagePlugin(Star):
             logger.info("[qwen] 后台采集跳过：刚刚已经采过（去重）")
             return False
 
-        configured = str(self.config.get("qianwen_command", "") or "")
+        configured = str(self._cfg("qwen", "qianwen_command", "") or "")
         if not qwen_collectors.resolve_cli(configured):
             if not self._qwen_no_cli_logged:
                 logger.warning("[qwen] 后台采集暂停：没找到 qianwen CLI（装好并登录后自动恢复）")
@@ -197,7 +217,7 @@ class UsagePlugin(Star):
     async def _qwen_loop(self):
         await asyncio.sleep(25)
         while True:
-            interval = max(5.0, float(self.config.get("qwen_interval_minutes", 60) or 60))
+            interval = max(5.0, float(self._cfg("qwen", "qwen_interval_minutes", 60) or 60))
             try:
                 await self._qwen_collect_once()
             except asyncio.CancelledError:
@@ -217,7 +237,7 @@ class UsagePlugin(Star):
     @filter.command("qwen", alias={"qw", "qwen额度"}, priority=100)
     async def qwen(self, event: AstrMessageEvent):
         """查询千问 Token Plan 额度（白名单外静默忽略）"""
-        if bool(self.config.get("require_command_prefix", True)) and not self._has_explicit_prefix(event):
+        if bool(self._cfg("general", "require_command_prefix", True)) and not self._has_explicit_prefix(event):
             try:
                 logger.info(
                     "[qwen] 裸触发已忽略（无指令前缀，按普通消息处理）msg=%r sender=%s"
@@ -236,16 +256,23 @@ class UsagePlugin(Star):
         allowed, reason = check_permission(
             sid,
             is_private=is_private,
-            source=str(self.config.get("whitelist_source", "own") or "own"),
+            source=str(self._cfg("access", "whitelist_source", "own") or "own"),
             data_path=self.data_path,
-            whitelist_file=str(self.config.get("whitelist_file", "") or ""),
-            admin_ids=self.config.get("admin_ids", []) or [],
-            gate_enabled=bool(self.config.get("gate_enabled", True)),
+            whitelist_file=str(self._cfg("access", "whitelist_file", "") or ""),
+            admin_ids=self._cfg("access", "admin_ids", []) or [],
+            gate_enabled=bool(self._cfg("access", "gate_enabled", True)),
         )
         if not allowed:
             logger.info(f"[qwen] /qwen 被忽略：sender={norm_qq(sid) or '?'} reason={reason}")
             await self._deny(event, "qwen", reason)
             return
+
+        if not bool(self._cfg("qwen", "qwen_enable", False)):
+            await self._notify_disabled_once(
+                event, "qwen", "千问额度查询未启用（请在配置中开启 qwen_enable）。"
+            )
+            return
+        self._disabled_notified.discard("qwen")
 
         arg = ""
         try:
@@ -253,7 +280,7 @@ class UsagePlugin(Star):
         except Exception:
             arg = ""
         force = any(k in arg.lower() for k in ("刷新", "refresh", "reload"))
-        tz_name = str(self.config.get("timezone", "Asia/Shanghai") or "Asia/Shanghai")
+        tz_name = str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai")
 
         result = await self._qwen_result(force=force)
         settings = self._qwen_settings()
@@ -261,7 +288,7 @@ class UsagePlugin(Star):
         series = self._qwen_series(now) if result.get("plan") else []
 
         img_path = ""
-        if bool(self.config.get("enable_image_card", True)) and result.get("plan"):
+        if bool(self._cfg("general", "enable_image_card", True)) and result.get("plan"):
             try:
                 img_path = (
                     await asyncio.to_thread(
@@ -303,18 +330,17 @@ class UsagePlugin(Star):
     # ------------------------------------------------------------ 反重力 + Claude Code /agy
 
     def _agy_sources(self):
-        c = self.config
-        if bool(c.get("agy_enable", True)):
+        if bool(self._cfg("antigravity", "agy_enable", False)):
             yield "antigravity", lambda: agy_collectors.collect_antigravity(
-                c.get("agy_command", "agy -p /usage --output-format json"),
-                float(c.get("agy_timeout", 90) or 90),
+                self._cfg("antigravity", "agy_command", "agy -p /usage --output-format json"),
+                float(self._cfg("antigravity", "agy_timeout", 90) or 90),
                 str(self.data_dir),
-                raw_log_dir=str(self.data_dir / "raw") if bool(c.get("keep_raw_log", True)) else None,
-                raw_log_days=int(c.get("raw_log_days", 30) or 30),
+                raw_log_dir=str(self.data_dir / "raw") if bool(self._cfg("antigravity", "keep_raw_log", True)) else None,
+                raw_log_days=int(self._cfg("antigravity", "raw_log_days", 30) or 30),
             )
-        if bool(c.get("enable_claude", False)):
+        if bool(self._cfg("claude", "enable_claude", False)):
             yield "claude", lambda: agy_collectors.collect_claude(
-                str(c.get("claude_credentials_path", "~/.claude/.credentials.json") or "~/.claude/.credentials.json")
+                str(self._cfg("claude", "claude_credentials_path", "~/.claude/.credentials.json") or "~/.claude/.credentials.json")
             )
 
     async def _agy_collect_all(self, min_gap: float = 0):
@@ -337,14 +363,14 @@ class UsagePlugin(Star):
                     self._agy_errors[name] = str(e)[:200]
                     logger.warning(f"[agy] {name} 采集失败: {e}")
             self.store.prune(
-                float(self.config.get("agy_retention_days", 30) or 30),
+                float(self._cfg("antigravity", "agy_retention_days", 30) or 30),
                 providers=("antigravity", "claude"),
             )
 
     async def _agy_loop(self):
         await asyncio.sleep(8)
         while True:
-            interval = max(5.0, float(self.config.get("agy_interval_minutes", 30) or 30))
+            interval = max(5.0, float(self._cfg("antigravity", "agy_interval_minutes", 30) or 30))
             try:
                 await self._agy_collect_all()
             except asyncio.CancelledError:
@@ -356,7 +382,7 @@ class UsagePlugin(Star):
     @filter.command("agy", priority=100)
     async def agy(self, event: AstrMessageEvent):
         """用 /agy 查询反重力额度（开启 enable_claude 时同时展示 Claude Code 摘要）。"""
-        if bool(self.config.get("require_command_prefix", True)) and not self._has_explicit_prefix(event):
+        if bool(self._cfg("general", "require_command_prefix", True)) and not self._has_explicit_prefix(event):
             try:
                 logger.info(
                     "[agy] 裸触发已忽略（无指令前缀，按普通消息处理）msg=%r sender=%s"
@@ -383,23 +409,20 @@ class UsagePlugin(Star):
             await self._deny(event, "agy", reason)
             return
 
-        if not bool(self.config.get("agy_enable", True)) and not bool(self.config.get("enable_claude", False)):
-            event.stop_event()
-            try:
-                await event.send(event.plain_result("反重力与 Claude Code 额度采集均未启用"))
-            except Exception as e:
-                logger.warning(f"[agy] 发送失败: {e}")
+        if not bool(self._cfg("antigravity", "agy_enable", False)) and not bool(self._cfg("claude", "enable_claude", False)):
+            await self._notify_disabled_once(event, "agy", "反重力与 Claude Code 额度采集均未启用")
             return
+        self._disabled_notified.discard("agy")
 
         await self._agy_collect_all(min_gap=180)
         now = time.time()
-        tz = qwen_report._tz(str(self.config.get("timezone", "Asia/Shanghai") or "Asia/Shanghai"))
-        lookback = float(self.config.get("agy_rate_lookback_hours", 24) or 24)
+        tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
+        lookback = float(self._cfg("antigravity", "agy_rate_lookback_hours", 24) or 24)
         series = self.store.since(0, providers=("antigravity", "claude"))
         analyses = agy_report.build_analyses(series, now, lookback)
 
         img_path = ""
-        if bool(self.config.get("enable_image_card", True)):
+        if bool(self._cfg("general", "enable_image_card", True)):
             try:
                 img_path = (
                     await asyncio.to_thread(
@@ -440,7 +463,7 @@ class UsagePlugin(Star):
     # ------------------------------------------------------------ Codex /codex
 
     def _codex_days(self) -> float:
-        return max(1.0, float(self.config.get("codex_retention_days", 30) or 30))
+        return max(1.0, float(self._cfg("codex", "codex_retention_days", 30) or 30))
 
     async def _codex_collect_once(self, force: bool = False) -> CodexSnapshot:
         async with self._codex_lock:
@@ -455,7 +478,7 @@ class UsagePlugin(Star):
     async def _codex_loop(self):
         await asyncio.sleep(15)
         while True:
-            interval = max(1.0, float(self.config.get("codex_interval_minutes", 30) or 30)) * 60
+            interval = max(1.0, float(self._cfg("codex", "codex_interval_minutes", 30) or 30)) * 60
             try:
                 await self._codex_collect_once()
             except asyncio.CancelledError:
@@ -467,7 +490,7 @@ class UsagePlugin(Star):
     @filter.command("codex", alias={"cx", "codex额度"}, priority=100)
     async def codex(self, event: AstrMessageEvent):
         """查询 Codex 额度及生图窗口（在线查询不可用时自动回退本地会话日志）。"""
-        if bool(self.config.get("require_command_prefix", True)) and not self._has_explicit_prefix(event):
+        if bool(self._cfg("general", "require_command_prefix", True)) and not self._has_explicit_prefix(event):
             return
 
         text = "Codex 额度暂时无法查询，请稍后发送 /codex 刷新。"
@@ -480,40 +503,41 @@ class UsagePlugin(Star):
                 is_private=is_private,
                 source="own",
                 data_path=self.data_path,
-                whitelist_file=self.config.get("whitelist_file", ""),
-                admin_ids=self.config.get("admin_ids", ()),
-                gate_enabled=bool(self.config.get("gate_enabled", True)),
+                whitelist_file=self._cfg("access", "whitelist_file", ""),
+                admin_ids=self._cfg("access", "admin_ids", ()),
+                gate_enabled=bool(self._cfg("access", "gate_enabled", True)),
             )
             if not allowed:
                 logger.info(f"[codex] 访问结果：{reason}")
-                text = str(self.config.get("deny_message", "") or "")
+                text = str(self._cfg("access", "deny_message", "") or "")
                 if text:
                     await event.send(event.plain_result(text))
                 return
-            if not bool(self.config.get("codex_enable", True)):
-                text = "Codex 额度采集未启用（codex_enable）。"
-            else:
-                snapshot = await self._codex_collect_once(force=force)
-                now = time.time()
-                tz = qwen_report._tz(str(self.config.get("timezone", "Asia/Shanghai") or "Asia/Shanghai"))
-                lookback = float(self.config.get("codex_rate_lookback_hours", 24) or 24)
-                series = self.store.since(0, providers=("codex",))
-                text = codex_report.summary_text(snapshot, series, now, tz, lookback, compact=False)
-                if bool(self.config.get("enable_image_card", True)):
-                    async with self._codex_card_lock:
-                        try:
-                            path = await asyncio.to_thread(
-                                codex_report.render_chart, snapshot, series, now, tz,
-                                self.data_dir / "codex_card.png", lookback,
+            if not bool(self._cfg("codex", "codex_enable", False)):
+                await self._notify_disabled_once(event, "codex", "Codex 额度采集未启用（codex_enable）。")
+                return
+            self._disabled_notified.discard("codex")
+            snapshot = await self._codex_collect_once(force=force)
+            now = time.time()
+            tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
+            lookback = float(self._cfg("codex", "codex_rate_lookback_hours", 24) or 24)
+            series = self.store.since(0, providers=("codex",))
+            text = codex_report.summary_text(snapshot, series, now, tz, lookback, compact=False)
+            if bool(self._cfg("general", "enable_image_card", True)):
+                async with self._codex_card_lock:
+                    try:
+                        path = await asyncio.to_thread(
+                            codex_report.render_chart, snapshot, series, now, tz,
+                            self.data_dir / "codex_card.png", lookback,
+                        )
+                        if path:
+                            compact_text = codex_report.summary_text(
+                                snapshot, series, now, tz, lookback, compact=True
                             )
-                            if path:
-                                compact_text = codex_report.summary_text(
-                                    snapshot, series, now, tz, lookback, compact=True
-                                )
-                                await event.send(event.chain_result([Comp.Plain(compact_text), Comp.Image.fromFileSystem(path)]))
-                                return
-                        except Exception as e:
-                            logger.warning(f"[codex] 图卡生成或发送异常: {type(e).__name__}")
+                            await event.send(event.chain_result([Comp.Plain(compact_text), Comp.Image.fromFileSystem(path)]))
+                            return
+                    except Exception as e:
+                        logger.warning(f"[codex] 图卡生成或发送异常: {type(e).__name__}")
             await event.send(event.plain_result(text))
         except Exception as e:
             logger.warning(f"[codex] 命令处理异常: {type(e).__name__}")

@@ -1,217 +1,285 @@
 {
-  "require_command_prefix": {
-    "description": "只认带前缀的指令",
-    "type": "bool",
-    "default": true,
-    "hint": "开=只有 /qwen、/agy、/codex 这类带前缀（或被 @、引用）才触发；私聊里光发裸词不触发，按普通消息处理"
+  "general": {
+    "description": "通用设置",
+    "type": "object",
+    "hint": "所有查询指令共用的触发方式、出图与时区设置",
+    "collapsed": false,
+    "items": {
+      "require_command_prefix": {
+        "description": "必须带指令前缀触发",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后仅响应 /qwen、/agy、/codex 或 @/引用触发；关闭后私聊发裸词也会触发"
+      },
+      "enable_image_card": {
+        "description": "发送额度图卡",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后查询会附带可视化图卡；关闭后仅发送文字摘要"
+      },
+      "timezone": {
+        "description": "显示时区",
+        "type": "string",
+        "default": "Asia/Shanghai",
+        "hint": "报告和图卡中时间使用的时区，例如 Asia/Shanghai"
+      }
+    }
   },
-  "deny_message": {
-    "description": "无权限时的回复",
-    "type": "string",
-    "default": "",
-    "hint": "留空则静默不回复"
+  "access": {
+    "description": "权限与白名单",
+    "type": "object",
+    "hint": "控制谁可以使用 /qwen 和 /codex（/agy 复用反重力插件白名单）",
+    "collapsed": false,
+    "items": {
+      "admin_ids": {
+        "description": "管理员 QQ 号",
+        "type": "list",
+        "default": [],
+        "hint": "每行填一个 QQ 号，私聊群聊均生效；留空则仅白名单文件内用户可用"
+      },
+      "gate_enabled": {
+        "description": "启用白名单拦截",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后仅管理员和白名单用户可使用 /codex 及 /qwen（own 模式）；关闭后所有人可用"
+      },
+      "whitelist_source": {
+        "description": "/qwen 白名单来源",
+        "type": "string",
+        "default": "own",
+        "hint": "own=使用本插件白名单；antigravity=复用反重力白名单；off=不限制任何人",
+        "options": ["own", "antigravity", "off"]
+      },
+      "whitelist_file": {
+        "description": "白名单文件路径",
+        "type": "string",
+        "default": "",
+        "hint": "留空则自动使用 plugin_data/astrbot_plugin_ai_usage/work_whitelist.json"
+      },
+      "deny_message": {
+        "description": "无权限提示语",
+        "type": "string",
+        "default": "",
+        "hint": "非白名单用户触发时的回复内容；留空则静默不回复"
+      }
+    }
   },
-  "enable_image_card": {
-    "description": "同时发一张图卡",
-    "type": "bool",
-    "default": true,
-    "hint": "/qwen、/agy、/codex 同时发送文字摘要和额度图卡"
+  "antigravity": {
+    "description": "Antigravity",
+    "type": "object",
+    "hint": "/agy 反重力额度采集配置",
+    "collapsed": true,
+    "items": {
+      "agy_enable": {
+        "description": "启用 /agy 额度查询",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后支持 /agy 查询并自动采集反重力额度；关闭后跳过采集"
+      },
+      "agy_command": {
+        "description": "agy 查询命令",
+        "type": "string",
+        "default": "agy -p /usage --output-format json",
+        "hint": "不在 PATH 中时填绝对路径，如 C:\\Users\\you\\AppData\\Local\\Programs\\agy\\agy.exe -p /usage --output-format json"
+      },
+      "agy_timeout": {
+        "description": "agy 命令超时（秒）",
+        "type": "int",
+        "default": 90,
+        "hint": "单次执行 agy 命令的最长等待时间，超时后本次采集失败"
+      },
+      "agy_interval_minutes": {
+        "description": "后台采集间隔（分钟）",
+        "type": "int",
+        "default": 30,
+        "hint": "定时采集反重力数据以绘制趋势曲线，最低 5 分钟（若启用 Claude Code 则共用此间隔）"
+      },
+      "agy_rate_lookback_hours": {
+        "description": "消耗速率统计窗口（小时）",
+        "type": "float",
+        "default": 24,
+        "hint": "用于预测额度耗尽时间的近期参考窗口，数值越大预测越平滑"
+      },
+      "agy_retention_days": {
+        "description": "采样数据保留天数",
+        "type": "int",
+        "default": 30,
+        "hint": "超过该天数的历史采样点会自动清理"
+      },
+      "keep_raw_log": {
+        "description": "保存原始采集日志",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后按天保存 agy 原始输出到数据目录 raw/，便于排查异常；关闭则不保存"
+      },
+      "raw_log_days": {
+        "description": "原始日志保留天数",
+        "type": "int",
+        "default": 30,
+        "hint": "超过该天数的原始日志文件会自动删除"
+      }
+    }
   },
-  "timezone": {
-    "description": "显示时区",
-    "type": "string",
-    "default": "Asia/Shanghai"
+  "claude": {
+    "description": "Claude Code",
+    "type": "object",
+    "hint": "独立于 Antigravity，读取本机 Claude Code 凭据查询额度（开启后文字摘要随 /agy 一并展示）",
+    "collapsed": true,
+    "items": {
+      "enable_claude": {
+        "description": "启用 Claude Code 额度",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后同步采集 Claude Code 额度，并在 /agy 文字摘要中一并展示"
+      },
+      "claude_credentials_path": {
+        "description": "Claude Code 凭据路径",
+        "type": "string",
+        "default": "~/.claude/.credentials.json",
+        "hint": "本机 Claude Code 登录凭据文件位置，默认读取 ~/.claude/.credentials.json"
+      }
+    }
   },
-  "whitelist_source": {
-    "description": "/qwen 的白名单来源",
-    "type": "string",
-    "default": "own",
-    "hint": "own=本插件自己的白名单（默认只有 admin_ids 里的人）；antigravity=复用反重力白名单；off=不拦人",
-    "options": ["own", "antigravity", "off"]
+  "qwen": {
+    "description": "千问 Token Plan",
+    "type": "object",
+    "hint": "/qwen 千问 Token Plan 额度采集与预估配置",
+    "collapsed": true,
+    "items": {
+      "qwen_enable": {
+        "description": "启用 /qwen 额度查询",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后支持 /qwen 查询；关闭后指令会提示未启用且不后台采集"
+      },
+      "qianwen_command": {
+        "description": "qianwen CLI 路径",
+        "type": "string",
+        "default": "",
+        "hint": "留空则自动在 PATH 与常见 npm 目录中查找；便携版请填 qianwen.cmd 完整路径"
+      },
+      "node_dir": {
+        "description": "Node 目录（便携版）",
+        "type": "string",
+        "default": "",
+        "hint": "仅在便携安装且 node 不在 PATH 时填写，例如 C:\\path\\to\\node；正常安装留空即可"
+      },
+      "cli_timeout": {
+        "description": "命令超时（秒）",
+        "type": "int",
+        "default": 60,
+        "hint": "单次执行 qianwen 命令的最长等待时间"
+      },
+      "period": {
+        "description": "用量统计周期",
+        "type": "string",
+        "default": "month",
+        "hint": "查询的汇总时间范围，支持 today、week、month、last-month 或 YYYY-MM"
+      },
+      "cache_seconds": {
+        "description": "查询结果缓存（秒）",
+        "type": "int",
+        "default": 120,
+        "hint": "缓存期内重复发 /qwen 直接复用结果；发 /qwen 刷新 可强制重查"
+      },
+      "qwen_auto_collect": {
+        "description": "后台自动采集",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后定时采集千问额度以积累月度曲线；关闭后仅在发 /qwen 时记录"
+      },
+      "qwen_interval_minutes": {
+        "description": "后台采集间隔（分钟）",
+        "type": "int",
+        "default": 60,
+        "hint": "定时采集千问额度的间隔，刚手动查询过会自动跳过本轮"
+      },
+      "qwen_retention_days": {
+        "description": "采样数据保留天数",
+        "type": "int",
+        "default": 45,
+        "hint": "超过该天数的历史采样会自动清理，建议不少于 35 天以覆盖整月曲线"
+      },
+      "estimate_model": {
+        "description": "折算参考模型",
+        "type": "string",
+        "default": "qwen4-max",
+        "hint": "估算可用 token 数时参考的模型名称，实时读取该模型单价"
+      },
+      "estimate_cache_hit": {
+        "description": "估算缓存命中率",
+        "type": "float",
+        "default": 0.93,
+        "hint": "估算 token 时的输入缓存命中比例（0~1），例如 0.93 表示 93%"
+      },
+      "estimate_output_ratio": {
+        "description": "估算输出 token 占比",
+        "type": "float",
+        "default": 0.008,
+        "hint": "估算 token 时的输出占比（0~1），例如 0.008 表示 0.8%"
+      }
+    }
   },
-  "gate_enabled": {
-    "description": "启用 /codex 白名单及 /qwen 的 own 白名单",
-    "type": "bool",
-    "default": true
-  },
-  "whitelist_file": {
-    "description": "/qwen（own）和 /codex 的白名单文件",
-    "type": "string",
-    "default": "",
-    "hint": "留空用 plugin_data/astrbot_plugin_ai_usage/work_whitelist.json；格式与反重力白名单一致"
-  },
-  "admin_ids": {
-    "description": "/qwen（own）和 /codex 的管理员 QQ 号",
-    "type": "list",
-    "default": [],
-    "hint": "每行一个；私聊群聊都认。留空等于只剩白名单文件里那几个人"
-  },
-  "agy_enable": {
-    "description": "启用反重力额度（/agy）",
-    "type": "bool",
-    "default": true
-  },
-  "agy_command": {
-    "description": "获取反重力额度的命令",
-    "type": "string",
-    "default": "agy -p /usage --output-format json",
-    "hint": "agy 不在 PATH 里时写绝对路径，Windows 例如 C:\\Users\\you\\AppData\\Local\\Programs\\agy\\agy.exe -p /usage --output-format json"
-  },
-  "agy_timeout": {
-    "description": "agy 命令超时（秒）",
-    "type": "int",
-    "default": 90
-  },
-  "agy_interval_minutes": {
-    "description": "反重力 / Claude Code 后台采集间隔（分钟）",
-    "type": "int",
-    "default": 30,
-    "hint": "攒采样点用，出图需要历史数据；发 /agy 时也会按 3 分钟间隔补采"
-  },
-  "agy_rate_lookback_hours": {
-    "description": "反重力混合预测的近期平滑窗口（小时）",
-    "type": "float",
-    "default": 24,
-    "hint": "默认 24 小时；与整周期均速按 7:3 混合预测，降低短时突发和夜间停用带来的预测抖动"
-  },
-  "agy_retention_days": {
-    "description": "反重力 / Claude Code 采样数据保留天数",
-    "type": "int",
-    "default": 30
-  },
-  "keep_raw_log": {
-    "description": "保存 agy 原始输出",
-    "type": "bool",
-    "default": true,
-    "hint": "按天写到插件数据目录的 raw/agy-YYYY-MM-DD.jsonl，用于排查额度重置等问题"
-  },
-  "raw_log_days": {
-    "description": "agy 原始输出保留天数",
-    "type": "int",
-    "default": 30
-  },
-  "enable_claude": {
-    "description": "采集 Claude Code（展示在 /agy 文字摘要中）",
-    "type": "bool",
-    "default": false
-  },
-  "claude_credentials_path": {
-    "description": "Claude Code 凭据文件",
-    "type": "string",
-    "default": "~/.claude/.credentials.json"
-  },
-  "qianwen_command": {
-    "description": "qianwen CLI 可执行文件",
-    "type": "string",
-    "default": "",
-    "hint": "留空自动探测（PATH / %APPDATA%\\npm）。便携安装示例：C:\\path\\to\\npm-global\\qianwen.cmd"
-  },
-  "node_dir": {
-    "description": "Node 所在目录（便携版）",
-    "type": "string",
-    "default": "",
-    "hint": "qianwen.cmd 只是壳子，真正跑的是 node。便携安装时填例如 C:\\path\\to\\node"
-  },
-  "cli_timeout": {
-    "description": "单条 qianwen 命令超时（秒）",
-    "type": "int",
-    "default": 60
-  },
-  "period": {
-    "description": "qianwen 用量汇总周期",
-    "type": "string",
-    "default": "month",
-    "hint": "可选 today / week / month / last-month / YYYY-MM"
-  },
-  "estimate_model": {
-    "description": "预估 token 用哪个模型的刊例价",
-    "type": "string",
-    "default": "qwen4-max",
-    "hint": "单价实时取自 qianwen models info <模型>，不写死"
-  },
-  "estimate_cache_hit": {
-    "description": "预估口径：缓存命中率",
-    "type": "float",
-    "default": 0.93,
-    "hint": "命中的输入 token 按 cache_read 价计，未命中按 input 价计"
-  },
-  "estimate_output_ratio": {
-    "description": "预估口径：输出 token 占比",
-    "type": "float",
-    "default": 0.008,
-    "hint": "输出按 output 价计，0.008 = 0.8%"
-  },
-  "cache_seconds": {
-    "description": "/qwen 结果缓存秒数",
-    "type": "int",
-    "default": 120,
-    "hint": "发 /qwen 刷新 可强制重查"
-  },
-  "qwen_auto_collect": {
-    "description": "千问额度后台自动采集",
-    "type": "bool",
-    "default": true,
-    "hint": "开=插件加载后自动定时查一次千问额度并存采样，不用发 /qwen 也能攒满一个月曲线"
-  },
-  "qwen_interval_minutes": {
-    "description": "千问额度后台采集间隔（分钟）",
-    "type": "int",
-    "default": 60,
-    "hint": "默认 60 分钟；手动 /qwen 刚采过的话这一轮会跳过，不会重复写点"
-  },
-  "qwen_retention_days": {
-    "description": "千问采样数据保留天数",
-    "type": "int",
-    "default": 45,
-    "hint": "千问按月统计，曲线要看整月，所以比反重力留得久；每次采集成功都会存一条采样"
-  },
-  "codex_enable": {
-    "description": "启用 Codex 额度（/codex）",
-    "type": "bool",
-    "default": true
-  },
-  "codex_auth_dir": {
-    "description": "Codex 在线认证目录（cliproxyapi auth）",
-    "type": "string",
-    "default": "",
-    "hint": "留空默认 ./cliproxyapi/auth；无有效在线账号时自动回退读取本地 codex_home 会话日志"
-  },
-  "codex_proxy_url": {
-    "description": "Codex 在线查询代理地址",
-    "type": "string",
-    "default": "",
-    "hint": "留空直连；如需代理例如 http://127.0.0.1:7890"
-  },
-  "codex_home": {
-    "description": "Codex 本地目录（离线会话日志兜底）",
-    "type": "string",
-    "default": "~/.codex",
-    "hint": "在线查询不可用时读取其中的 sessions 日志（仅反映最近一次使用 Codex 时的额度）"
-  },
-  "codex_cache_seconds": {
-    "description": "/codex 额度缓存秒数",
-    "type": "int",
-    "default": 120
-  },
-  "codex_auto_collect": {
-    "description": "Codex 额度后台自动采集",
-    "type": "bool",
-    "default": true
-  },
-  "codex_interval_minutes": {
-    "description": "Codex 额度后台采集间隔（分钟）",
-    "type": "int",
-    "default": 30
-  },
-  "codex_retention_days": {
-    "description": "Codex 采样数据保留天数",
-    "type": "int",
-    "default": 30
-  },
-  "codex_rate_lookback_hours": {
-    "description": "Codex 混合预测的近期平滑窗口（小时）",
-    "type": "float",
-    "default": 24,
-    "hint": "默认 24 小时；与整周期均速按 7:3 混合预测，降低短时突发和夜间停用带来的预测抖动"
+  "codex": {
+    "description": "Codex",
+    "type": "object",
+    "hint": "/codex 额度查询、在线认证与离线兜底配置",
+    "collapsed": true,
+    "items": {
+      "codex_enable": {
+        "description": "启用 /codex 额度查询",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后支持 /codex 查询；关闭后指令会提示未启用"
+      },
+      "codex_auth_dir": {
+        "description": "在线认证目录",
+        "type": "string",
+        "default": "",
+        "hint": "cliproxyapi 认证文件目录，留空默认 ./cliproxyapi/auth；不可用时自动回退本地日志"
+      },
+      "codex_proxy_url": {
+        "description": "在线查询代理地址",
+        "type": "string",
+        "default": "",
+        "hint": "留空则直连；需要代理时填完整地址，例如 http://127.0.0.1:7890"
+      },
+      "codex_home": {
+        "description": "Codex 本地目录",
+        "type": "string",
+        "default": "~/.codex",
+        "hint": "在线查询不可用时，从此目录下的 sessions 日志读取最近一次使用记录"
+      },
+      "codex_cache_seconds": {
+        "description": "查询结果缓存（秒）",
+        "type": "int",
+        "default": 120,
+        "hint": "缓存期内重复发 /codex 直接复用结果；发 /codex 刷新 可强制重查"
+      },
+      "codex_auto_collect": {
+        "description": "后台自动采集",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后定时采集 Codex 额度以绘制曲线；关闭后仅在查询时记录"
+      },
+      "codex_interval_minutes": {
+        "description": "后台采集间隔（分钟）",
+        "type": "int",
+        "default": 30,
+        "hint": "定时采集 Codex 额度的间隔时间，最低 1 分钟"
+      },
+      "codex_rate_lookback_hours": {
+        "description": "消耗速率统计窗口（小时）",
+        "type": "float",
+        "default": 24,
+        "hint": "用于预测额度耗尽时间的近期参考窗口，数值越大预测越平滑"
+      },
+      "codex_retention_days": {
+        "description": "采样数据保留天数",
+        "type": "int",
+        "default": 30,
+        "hint": "超过该天数的历史采样点会自动清理"
+      }
+    }
   }
 }
