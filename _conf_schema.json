@@ -28,33 +28,33 @@
   "access": {
     "description": "权限与白名单",
     "type": "object",
-    "hint": "控制谁可以使用 /qwen 和 /codex（/agy 复用反重力插件白名单）",
+    "hint": "控制谁可以使用 /agy、/qwen、/codex 指令",
     "collapsed": false,
     "items": {
       "admin_ids": {
         "description": "管理员 QQ 号",
         "type": "list",
         "default": [],
-        "hint": "每行填一个 QQ 号，私聊群聊均生效；留空则仅白名单文件内用户可用"
+        "hint": "每行填一个 QQ 号，对 /agy、/qwen、/codex 的私聊和群聊均生效；留空则仅白名单文件内用户可用（inherit 模式下仍放行 AstrBot 管理员）"
       },
       "gate_enabled": {
         "description": "启用白名单拦截",
         "type": "bool",
         "default": true,
-        "hint": "开启后仅管理员和白名单用户可使用 /codex 及 /qwen（own 模式）；关闭后所有人可用"
+        "hint": "开启后按白名单模式限制 /agy、/qwen、/codex 的使用权限；关闭后所有人可用"
       },
       "whitelist_source": {
-        "description": "/qwen 白名单来源",
+        "description": "白名单模式",
         "type": "string",
-        "default": "own",
-        "hint": "own=使用本插件白名单；antigravity=复用反重力白名单；off=不限制任何人",
-        "options": ["own", "antigravity", "off"]
+        "default": "inherit",
+        "hint": "inherit=继承 AstrBot 管理员并叠加本插件白名单；custom=仅用本插件配置的管理员和白名单；off=不限制任何人",
+        "options": ["inherit", "custom", "off"]
       },
       "whitelist_file": {
         "description": "白名单文件路径",
         "type": "string",
         "default": "",
-        "hint": "留空则自动使用 plugin_data/astrbot_plugin_ai_usage/work_whitelist.json"
+        "hint": "用于 /agy、/qwen、/codex 的白名单文件路径；留空则自动使用 plugin_data/astrbot_plugin_ai_usage/work_whitelist.json"
       },
       "deny_message": {
         "description": "无权限提示语",

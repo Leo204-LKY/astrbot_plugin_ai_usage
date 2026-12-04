@@ -1,17 +1,21 @@
 """白名单门禁。
 
-默认走 own 模式：**独立白名单（请在配置 admin_ids 或白名单文件中填入管理员 QQ）**，私聊群聊只认管理员
-能用，不再复用反重力那一批人。判定顺序：
+统一控制 /agy、/qwen、/codex 的使用权限，仅读取 AstrBot 管理员状态与本插件本地配置，
+不依赖其他第三方插件。判定顺序：
 
-  1) 闸门关闭（whitelist_source=off 或 own+gate_enabled=false） -> 放行（gate_disabled）
-  2) sender 在 admins              -> 放行（admin）
-  3) 私聊里非 admin                -> 拦（private_not_admin）
-  4) sender 在 members             -> 放行（whitelist；own 模式下 members 默认为空）
-  5) 其余                          -> 拦（not_whitelisted）
+  1) 闸门关闭（whitelist_source=off 或 gate_enabled=false） -> 放行（gate_disabled）
+  2) inherit 模式下 sender 为 AstrBot 管理员               -> 放行（bot_admin）
+  3) sender 在本插件 admins（admin_ids + 白名单文件 admins）-> 放行（admin）
+  4) 私聊里非 admin                                         -> 拦（private_not_admin）
+  5) sender 在本插件白名单文件 members                       -> 放行（whitelist）
+  6) 其余                                                   -> 拦（not_whitelisted）
 
-antigravity 模式仍保留（复用反重力干活白名单，语义与 astrbot_plugin_ai_usage 一致），
-切回去只要把 whitelist_source 改成 antigravity。每次调用都重新读盘，改了不用重启插件。
-本模块不依赖 AstrBot，方便单独跑自检。
+支持三种模式：
+  - inherit（默认；兼容旧值 antigravity）：继承 AstrBot 管理员并叠加本插件白名单
+  - custom（兼容旧值 own）：仅使用本插件配置的 admin_ids 和白名单文件，不自动放行 AstrBot 管理员
+  - off：关闭限制，所有人可用
+
+每次调用都重新读盘，改了白名单文件不用重启插件。本模块不依赖 AstrBot，方便单独跑自检。
 """
 from __future__ import annotations
 
@@ -19,15 +23,11 @@ import json
 import re
 from pathlib import Path
 
-AGY_PLUGIN_NAME = "astrbot_plugin_antigravity"
-# 反重力在配置缺失时使用的兜底管理员（与其 _DEFAULT_WORK_ADMIN_IDS 一致）
-_DEFAULT_WORK_ADMIN_IDS = ()
-# own 模式的兜底管理员（默认留空，由配置 admin_ids 指定）
-_OWN_DEFAULT_ADMIN_IDS = ()
+_DEFAULT_ADMIN_IDS = ()
 
 
 def norm_qq(raw) -> str:
-    """把任意输入规整成纯数字 QQ 号（5~11 位，其余视为无效），与反重力 _norm_qq 同规则。"""
+    """把任意输入规整成纯数字 QQ 号（5~11 位，其余视为无效）。"""
     s = re.sub(r"\D", "", str(raw if raw is not None else ""))
     if not s or len(s) < 5 or len(s) > 11:
         return ""
@@ -47,28 +47,11 @@ def _read_json(path: Path) -> dict:
     return {}
 
 
-def agy_config_path(data_path: str | Path) -> Path:
-    return Path(data_path) / "config" / f"{AGY_PLUGIN_NAME}_config.json"
-
-
-def agy_whitelist_path(data_path: str | Path, agy_cfg: dict) -> Path:
-    """反重力白名单文件：优先配置里的 work_whitelist_file，其次插件默认 data_dir。"""
-    candidates = []
-    raw = str(agy_cfg.get("work_whitelist_file", "") or "").strip()
-    if raw:
-        p = Path(raw).expanduser()
-        candidates.append(p if p.is_absolute() else Path.cwd() / p)
-    candidates.append(Path(data_path) / "plugin_data" / AGY_PLUGIN_NAME / "work_whitelist.json")
-    for c in candidates:
-        try:
-            if c.exists():
-                return c
-        except Exception:
-            continue
-    return candidates[0]
-
-
-def _sets_from_whitelist(wl_file: Path, extra_admin_ids=(), default_admins=_DEFAULT_WORK_ADMIN_IDS) -> tuple[set, set]:
+def _sets_from_whitelist(
+    wl_file: Path,
+    extra_admin_ids=(),
+    default_admins=_DEFAULT_ADMIN_IDS,
+) -> tuple[set[str], set[str]]:
     """返回 (admins, members)；members 已剔除 admins。"""
     admins: set[str] = set()
     members: set[str] = set()
@@ -98,57 +81,53 @@ def _sets_from_whitelist(wl_file: Path, extra_admin_ids=(), default_admins=_DEFA
     return admins, members
 
 
+def _normalize_source(source: str) -> str:
+    s = str(source or "inherit").strip().lower()
+    if s == "antigravity":
+        return "inherit"
+    if s == "own":
+        return "custom"
+    if s in ("inherit", "custom", "off"):
+        return s
+    return "inherit"
+
+
 def check_permission(
     sender_id,
     is_private: bool = False,
     *,
-    source: str = "own",
+    source: str = "inherit",
     data_path: str | Path,
     whitelist_file: str = "",
     admin_ids=(),
     gate_enabled: bool = True,
+    is_bot_admin: bool = False,
 ) -> tuple[bool, str]:
-    """返回 (能不能用 /qwen, 原因)。
+    """返回 (是否允许使用指令, 原因)。
 
-    原因取值：admin / whitelist / not_whitelisted / private_not_admin /
-    gate_disabled / unknown_sender。
+    原因取值：bot_admin / admin / whitelist / not_whitelisted /
+    private_not_admin / gate_disabled / unknown_sender。
     """
-    source = str(source or "own").strip().lower()
+    mode = _normalize_source(source)
 
-    if source == "off":
+    if mode == "off" or not gate_enabled:
         return True, "gate_disabled"
 
-    if source == "antigravity":
-        agy_cfg = _read_json(agy_config_path(data_path))
-        if not bool(agy_cfg.get("work_gate_enabled", True)):
-            return True, "gate_disabled"
-        sid = norm_qq(sender_id)
-        if not sid:
-            return False, "unknown_sender"
-        admins, members = _sets_from_whitelist(
-            agy_whitelist_path(data_path, agy_cfg), agy_cfg.get("work_admin_ids", "")
-        )
-        if sid in admins:
-            return True, "admin"
-        if is_private:
-            return False, "private_not_admin"
-        if sid in members:
-            return True, "whitelist"
-        return False, "not_whitelisted"
+    if mode == "inherit" and is_bot_admin:
+        return True, "bot_admin"
 
-    # own：用本插件自己的白名单（文件格式与反重力一致）
-    if not gate_enabled:
-        return True, "gate_disabled"
     sid = norm_qq(sender_id)
     if not sid:
         return False, "unknown_sender"
+
     raw = str(whitelist_file or "").strip()
     if raw:
         p = Path(raw).expanduser()
         p = p if p.is_absolute() else Path.cwd() / p
     else:
         p = Path(data_path) / "plugin_data" / "astrbot_plugin_ai_usage" / "work_whitelist.json"
-    admins, members = _sets_from_whitelist(p, admin_ids, _OWN_DEFAULT_ADMIN_IDS)
+
+    admins, members = _sets_from_whitelist(p, admin_ids, _DEFAULT_ADMIN_IDS)
     if sid in admins:
         return True, "admin"
     if is_private:

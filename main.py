@@ -27,7 +27,7 @@ PLUGIN_NAME = "astrbot_plugin_ai_usage"
     PLUGIN_NAME,
     "likey",
     "AI 额度监控与查询：/agy（含 Claude Code）、/qwen、/codex",
-    "1.0.1",
+    "1.0.2",
 )
 class UsagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -110,6 +110,23 @@ class UsagePlugin(Star):
         except Exception:
             is_private = False
         return sid, is_private
+
+    def _check_access(self, event: AstrMessageEvent) -> tuple[bool, str]:
+        sid, is_private = self._sender_ctx(event)
+        try:
+            is_bot_admin = bool(event.is_admin())
+        except Exception:
+            is_bot_admin = False
+        return check_permission(
+            sid,
+            is_private=is_private,
+            source=str(self._cfg("access", "whitelist_source", "inherit") or "inherit"),
+            data_path=self.data_path,
+            whitelist_file=str(self._cfg("access", "whitelist_file", "") or ""),
+            admin_ids=self._cfg("access", "admin_ids", []) or [],
+            gate_enabled=bool(self._cfg("access", "gate_enabled", True)),
+            is_bot_admin=is_bot_admin,
+        )
 
     async def _deny(self, event: AstrMessageEvent, tag: str, reason: str) -> None:
         """白名单外：默认静默不回，并 stop_event 挡住后面的 LLM。"""
@@ -253,15 +270,7 @@ class UsagePlugin(Star):
             % (str(event.message_str or "")[:40], sid, is_private)
         )
 
-        allowed, reason = check_permission(
-            sid,
-            is_private=is_private,
-            source=str(self._cfg("access", "whitelist_source", "own") or "own"),
-            data_path=self.data_path,
-            whitelist_file=str(self._cfg("access", "whitelist_file", "") or ""),
-            admin_ids=self._cfg("access", "admin_ids", []) or [],
-            gate_enabled=bool(self._cfg("access", "gate_enabled", True)),
-        )
+        allowed, reason = self._check_access(event)
         if not allowed:
             logger.info(f"[qwen] /qwen 被忽略：sender={norm_qq(sid) or '?'} reason={reason}")
             await self._deny(event, "qwen", reason)
@@ -398,12 +407,7 @@ class UsagePlugin(Star):
             % (str(event.message_str or "")[:40], sid, is_private)
         )
 
-        allowed, reason = check_permission(
-            sid,
-            is_private=is_private,
-            source="antigravity",
-            data_path=self.data_path,
-        )
+        allowed, reason = self._check_access(event)
         if not allowed:
             logger.info(f"[agy] /agy 被忽略：sender={norm_qq(sid) or '?'} reason={reason}")
             await self._deny(event, "agy", reason)
@@ -498,20 +502,10 @@ class UsagePlugin(Star):
             sid, is_private = self._sender_ctx(event)
             force = any(arg in {"刷新", "refresh"} for arg in str(event.message_str or "").lower().split()[1:])
             logger.info(f"[codex] 命中 refresh={force} private={is_private}")
-            allowed, reason = check_permission(
-                sid,
-                is_private=is_private,
-                source="own",
-                data_path=self.data_path,
-                whitelist_file=self._cfg("access", "whitelist_file", ""),
-                admin_ids=self._cfg("access", "admin_ids", ()),
-                gate_enabled=bool(self._cfg("access", "gate_enabled", True)),
-            )
+            allowed, reason = self._check_access(event)
             if not allowed:
                 logger.info(f"[codex] 访问结果：{reason}")
-                text = str(self._cfg("access", "deny_message", "") or "")
-                if text:
-                    await event.send(event.plain_result(text))
+                await self._deny(event, "codex", reason)
                 return
             if not bool(self._cfg("codex", "codex_enable", False)):
                 await self._notify_disabled_once(event, "codex", "Codex 额度采集未启用（codex_enable）。")

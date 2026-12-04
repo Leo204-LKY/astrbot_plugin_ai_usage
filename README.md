@@ -33,7 +33,9 @@
 ## 权限与防误触
 
 - 开启 `require_command_prefix`（默认开启）时，私聊里直接发送裸词 `agy`/`qwen`/`codex` 不会触发指令，需带 `/`、`／`、`!` 前缀或 `@`/引用。
-- `/agy` 复用 `astrbot_plugin_antigravity` 的白名单语义（admins ∪ members，私聊仅限 admin）。
-- `/qwen` 与 `/codex` 使用独立白名单（`admin_ids` + `whitelist_file`，默认 `data/plugin_data/astrbot_plugin_ai_usage/work_whitelist.json`）；`/qwen` 可通过 `whitelist_source` 切换 `own` / `antigravity` / `off`。
+- `/agy`、`/qwen`、`/codex` 统一使用本插件的权限与白名单配置（`gate_enabled`、`whitelist_source`、`admin_ids`、`whitelist_file`，默认白名单路径为 `data/plugin_data/astrbot_plugin_ai_usage/work_whitelist.json`）：
+  - `inherit`（默认）：放行 AstrBot 管理员，并叠加本插件配置的 `admin_ids` 与白名单文件（`admins` 私聊/群聊均可使用，`members` 仅限群聊使用）。
+  - `custom`：仅校验本插件配置的 `admin_ids` 与白名单文件，不自动放行 AstrBot 管理员。
+  - `off`（或关闭 `gate_enabled`）：不限制任何人。
 
 数据统一存放在 `data/plugin_data/astrbot_plugin_ai_usage/usage.db`（SQLite），按 `provider` 独立保留与清理。
