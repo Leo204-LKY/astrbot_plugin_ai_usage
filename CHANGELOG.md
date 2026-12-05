@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，所有版本记录均基于仓库实际提交历史整理。
 
+## [1.0.3] - 2026-12-05
+
+### 优化
+- 重写适合公开发布的 `README.md`，并补充完整版本更新日志 `CHANGELOG.md`。
+- 按 AstrBot 插件市场规范完善 `metadata.yaml`（补充仓库地址、分类 `utility`、标签与支持平台列表）。
+
+---
+
 ## [1.0.2] - 2026-12-05
 
 ### 修复

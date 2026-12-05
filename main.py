@@ -27,7 +27,7 @@ PLUGIN_NAME = "astrbot_plugin_ai_usage"
     PLUGIN_NAME,
     "likey",
     "AI 额度监控与查询：/agy（含 Claude Code）、/qwen、/codex",
-    "1.0.2",
+    "1.0.3",
 )
 class UsagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
