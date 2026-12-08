@@ -35,6 +35,7 @@ class Sample:
     resets_at: float | None
     window_sec: int
     ts: float = field(default_factory=time.time)
+    quota_multiplier: float | None = None  # 相对于同一额度池基准套餐的周额度倍率
 
 
 # ---------------------------------------------------------------- 工具函数

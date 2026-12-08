@@ -5,7 +5,7 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -13,6 +13,7 @@ from pathlib import Path
 import aiohttp
 
 from .agy_collectors import Sample, SourceUnavailable, collect_codex as collect_codex_offline
+from .quota import QuotaMultipliers
 
 AUTH_DIR = Path(r"./cliproxyapi/auth")  # 默认 cliproxyapi auth 目录，可在插件配置 codex_auth_dir 中覆盖
 PROXY_URL = None  # 默认无代理，可在插件配置 codex_proxy_url 中覆盖
@@ -20,6 +21,7 @@ USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CACHE_SECONDS = 120
 WINDOWS = {"5h": ("5小时", 18000), "weekly": ("每周", 604800)}
 _PLANS = {"free", "plus", "pro", "team", "business", "enterprise", "edu", "go"}
+_PRO_TIER = re.compile(r"pro[-_ ]?(100|200|500|5x|20x)")
 _IMAGE_HEADER = re.compile(r"(x-imagegen-.+)-primary-(.+)")
 
 
@@ -106,14 +108,18 @@ class CodexAccount:
     windows: dict
     observed_at: float
     message: str = ""
+    weekly_account_key: str | None = None
+    weekly_multiplier: float | None = None
 
     def sample(self, window: str) -> Sample | None:
         raw = self.windows.get(window)
         if not raw or raw["used_percent"] is None:
             return None
         label, seconds = WINDOWS[window]
-        return Sample("codex", f"{self.key}:{window}", f"{self.plan} · {label}",
-                      raw["used_percent"], raw["reset_at"], seconds, self.observed_at)
+        key = self.weekly_account_key if window == "weekly" else None
+        multiplier = self.weekly_multiplier if key is not None else None
+        return Sample("codex", f"{key or self.key}:{window}", f"{self.plan} · {label}",
+                      raw["used_percent"], raw["reset_at"], seconds, self.observed_at, multiplier)
 
 
 @dataclass(frozen=True)
@@ -126,9 +132,31 @@ class CodexSnapshot:
                 if (sample := account.sample(window)) is not None]
 
 
+def _pro_tier(name: str) -> str | None:
+    match = _PRO_TIER.fullmatch(name)
+    if match is None:
+        return None
+    tier = match[1]
+    return "pro-" + {"5x": "100", "20x": "200"}.get(tier, tier)
+
+
 def _plan_from_filename(path: Path) -> str:
-    parts = path.stem.lower().rsplit("-", 1)
+    stem = path.stem.lower()
+    parts = stem.rsplit("-", 1)
+    match = re.search(rf"-({_PRO_TIER.pattern})$", stem)
+    if match:
+        return _pro_tier(match[1]) or "未知"
     return parts[-1] if len(parts) == 2 and parts[-1] in _PLANS else "未知"
+
+
+def _reported_plan(data: dict, fallback: str) -> str:
+    raw = data.get("plan_type")
+    if not isinstance(raw, str):
+        return fallback
+    name = raw.strip().lower()
+    if name == "pro" and _pro_tier(fallback):
+        return fallback
+    return _pro_tier(name) or (name if name in _PLANS else fallback)
 
 
 class CodexCollector:
@@ -140,6 +168,7 @@ class CodexCollector:
         auth_dir: str | Path = "",
         proxy_url: str | None = None,
         codex_home: str = "~/.codex",
+        weekly_multipliers: QuotaMultipliers | None = None,
     ):
         self.snapshot_path = snapshot_path
         self.cache_seconds = cache_seconds
@@ -148,20 +177,25 @@ class CodexCollector:
         raw_proxy = str(proxy_url or "").strip()
         self.proxy_url = raw_proxy or PROXY_URL
         self.codex_home = str(codex_home or "~/.codex").strip() or "~/.codex"
+        self.weekly_multipliers = weekly_multipliers
         self._cache: tuple[float, tuple[CodexAccount, ...]] | None = None
         self._lock = asyncio.Lock()
 
     async def _fetch_one(self, session: aiohttp.ClientSession, path: Path) -> CodexAccount:
         key = sha256(path.name.casefold().encode()).hexdigest()[:24]
         plan = _plan_from_filename(path)
+        weekly_key = None
 
         def result(windows: dict, message: str = "", observed_at: float | None = None):
-            return CodexAccount(key, plan, windows, time.time() if observed_at is None else observed_at, message)
+            ts = time.time() if observed_at is None else observed_at
+            multiplier = self.weekly_multipliers.at(plan, ts) if self.weekly_multipliers else None
+            return CodexAccount(key, plan, windows, ts, message, weekly_key, multiplier)
 
         auth = _object(path)
         token, account = auth.get("access_token"), auth.get("account_id")
         if not all(isinstance(v, str) and v.strip() for v in (token, account)):
             return result({}, "缺少账号字段")
+        weekly_key = "account-" + sha256(account.strip().encode()).hexdigest()[:24]
         headers = {"Authorization": f"Bearer {token}", "ChatGPT-Account-Id": account,
                    "Accept": "application/json"}
         try:
@@ -173,6 +207,8 @@ class CodexCollector:
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             return result({}, f"查询失败（{type(exc).__name__}）")
         observed_at = time.time()
+        if isinstance(data, dict):
+            plan = _reported_plan(data, plan)
         windows = _usage_windows(data, observed_at) if isinstance(data, dict) else {}
         return result(windows, "" if windows else "响应未包含额度窗口", observed_at)
 
@@ -206,6 +242,23 @@ class CodexCollector:
             return (fallback,) if fallback else ()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
             accounts = tuple(await asyncio.gather(*(self._fetch_one(session, path) for path in paths)))
+        # 同一在线账户可能在换套餐时同时存在新旧认证文件。
+        by_key: dict[str, CodexAccount] = {}
+        observed_plans: dict[str, set[str]] = {}
+        for account in accounts:
+            key = account.weekly_account_key or account.key
+            if account.windows:
+                observed_plans.setdefault(key, set()).add(account.plan)
+            current = by_key.get(key)
+            if current is None or (bool(account.windows), account.observed_at) > (
+                bool(current.windows), current.observed_at
+            ):
+                by_key[key] = account
+        accounts = tuple(
+            replace(account, plan="未知", weekly_multiplier=None)
+            if len(observed_plans.get(key, ())) > 1 else account
+            for key, account in by_key.items()
+        )
         if any(a.windows for a in accounts):
             return accounts
         # 所有在线账号均未拿到有效额度窗口时，尝试离线会话日志兜底

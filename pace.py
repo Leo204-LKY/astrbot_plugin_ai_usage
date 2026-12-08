@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, is_dataclass, replace
 from datetime import datetime
+from math import isclose, isfinite
 from pathlib import Path
 
 ICONS_DIR = Path(__file__).resolve().parent / "assets" / "icons"
@@ -62,6 +63,8 @@ class PrevCycle:
     max_used: float           # 上周期最高用量 %
     end_used: float           # 上周期末用量 %
     early_reset: bool         # 是否提前重置（>1h before scheduled resets_at）
+    plan_switch: bool = False
+    rebased: bool = False
 
 
 def _is_rolling_idle_point(s) -> bool:
@@ -73,12 +76,45 @@ def _is_rolling_idle_point(s) -> bool:
     return abs(s.resets_at - (s.ts + s.window_sec)) < 120
 
 
+def _quota_multiplier(sample) -> float | None:
+    return getattr(sample, "quota_multiplier", None)
+
+
+def _quota_changed(a, b) -> bool:
+    return _quota_multiplier(a) != _quota_multiplier(b) or (
+        getattr(a, "provider", None) == "codex"
+        and getattr(a, "window", "").startswith("account-")
+        and a.label != b.label
+    )
+
+
+def _quota_ratio(source: float | None, target: float | None) -> float | None:
+    if source is None or target is None:
+        return None
+    ratio = source / target
+    return ratio if ratio > 0 and isfinite(ratio * 110) else None
+
+
+def _switch_before_reset(a, b) -> bool:
+    return _quota_changed(a, b) and a.resets_at is not None and b.ts < a.resets_at
+
+
 def same_window(a, b) -> bool:
     """a、b 为同一序列中相邻的两个采样（a 在前），判断是否属于同一额度周期。"""
     a_idle = _is_rolling_idle_point(a)
     b_idle = _is_rolling_idle_point(b)
     if a_idle or b_idle:
         return a_idle and b_idle  # 空闲过渡点单独成段，不污染前后有效周期
+    if _quota_changed(a, b):
+        ratio = _quota_ratio(_quota_multiplier(a), _quota_multiplier(b))
+        if ratio is None:
+            return False
+        old_used = a.used_pct * ratio
+        return (
+            _switch_before_reset(a, b) and b.resets_at is not None
+            and abs(a.resets_at - b.resets_at) < 600
+            and b.used_pct >= old_used - min(DROP_PCT, old_used * 0.1)
+        )
     if a.used_pct < IDLE_PCT and b.used_pct < IDLE_PCT:
         return True  # 非滚动的 0% 点保持在原段内
     if b.used_pct < a.used_pct - DROP_PCT:
@@ -132,10 +168,12 @@ def settle_segment(seg: list) -> list:
         return []
     out = [None] * len(seg)
     running_min = seg[-1].used_pct
+    target = _quota_multiplier(seg[-1])
     for i in range(len(seg) - 1, -1, -1):
         s = seg[i]
-        if s.used_pct < running_min:
-            running_min = s.used_pct
+        ratio = _quota_ratio(_quota_multiplier(s), target)
+        used = s.used_pct * ratio if ratio is not None else s.used_pct
+        running_min = min(running_min, used)
         out[i] = _with_used_pct(s, running_min)
     return out
 
@@ -159,10 +197,11 @@ def is_idle(seg: list, now: float) -> bool:
 
 
 def find_prev_cycle(series: list, cycle_sec: float, now: float) -> PrevCycle | None:
-    """从完整序列中找出上一个有效周期（跳过空闲段和 <12h 或 <1% 的碎片周期）。"""
+    """找出上一有效周期。跨倍率的参考允许用单点，普通周期仍需至少 12 小时采样。"""
     segs = segments(series)
     if len(segs) < 2:
         return None
+    current_multiplier = _quota_multiplier(series[-1])
     for i in range(len(segs) - 2, -1, -1):
         sg = segs[i]
         if is_idle(sg, sg[-1].ts):
@@ -173,17 +212,22 @@ def find_prev_cycle(series: list, cycle_sec: float, now: float) -> PrevCycle | N
         span = sg[-1].ts - sg[0].ts
         settled_sg = settle_segment(sg)
         max_used = max(s.used_pct for s in settled_sg)
-        if span < 12 * 3600 or max_used < 1.0:
+        ratio = _quota_ratio(_quota_multiplier(sg[-1]), current_multiplier)
+        quota_reference = ratio is not None and not isclose(ratio, 1.0)
+        if (span < 12 * 3600 and not quota_reference) or max_used < 1.0:
             continue
-        next_ts = segs[i + 1][0].ts
-        early_reset = (prev_end - next_ts) > 3600
+        next_sample = segs[i + 1][0]
+        plan_switch = _switch_before_reset(sg[-1], next_sample)
+        early_reset = not plan_switch and (prev_end - next_sample.ts) > 3600
         return PrevCycle(
             samples=settled_sg,
-            cycle_start=prev_end - cycle_sec,
+            cycle_start=prev_end - (sg[-1].window_sec or cycle_sec),
             cycle_end=prev_end,
             max_used=max_used,
             end_used=settled_sg[-1].used_pct,
             early_reset=early_reset,
+            plan_switch=plan_switch,
+            rebased=any(_quota_multiplier(s) != _quota_multiplier(sg[-1]) for s in sg),
         )
     return None
 
@@ -202,7 +246,9 @@ def analyze(series: list, now: float, lookback_h: float = 24) -> Analysis:
         if is_idle(prev_sg, prev_sg[-1].ts):
             continue
         prev_end = prev_sg[-1].resets_at
-        if prev_end is not None and (prev_end - segs[i + 1][0].ts) > 3600:
+        next_sample = segs[i + 1][0]
+        if (prev_end is not None and not _switch_before_reset(prev_sg[-1], next_sample)
+                and (prev_end - next_sample.ts) > 3600):
             early_reset = True
         break
     ideal = rate = eta = None
@@ -273,7 +319,7 @@ def interval_usage(sw: list) -> list[tuple[float, float, float]]:
             continue
         if prev_last is not None:
             a, b = prev_last, sg[0]
-            if b.ts > a.ts:
+            if b.ts > a.ts and not _quota_changed(a, b):
                 d = b.used_pct if b.used_pct < a.used_pct else max(0.0, b.used_pct - a.used_pct)
                 out.append((a.ts, min(b.ts - a.ts, 3 * 3600), d))
         for a, b in zip(sg, sg[1:]):
@@ -421,7 +467,9 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
     ax.set_zorder(ax2.get_zorder() + 1)
     ax.patch.set_visible(False)
     ax2.set_facecolor(PANEL)
-    bars = binned_usage(sw, spec.bin_sec) if (sw and aw and not aw.idle) else []
+    # 保留原始口径给柱状图，避免把已折算的折线点再次折算。
+    raw_sw = [s for s in all_segs[-1] if t0 - 60 <= s.ts <= right + 60] if sw else []
+    bars = binned_usage(raw_sw, spec.bin_sec) if sw and not aw.idle else []
     if bars:
         ax2.bar([dt(t) for t, _ in bars], [d for _, d in bars],
                 width=spec.bin_sec / 86400 * 0.78, align="edge",
@@ -443,22 +491,33 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
         ax2.tick_params(right=False, labelright=False)
 
     # 3. 上周期虚线参考曲线（Scheme A：按相对偏移对齐到当前 X 轴，不填红/绿色）
+    y_max = 100.0
     prev_cycle = find_prev_cycle(full_sw, spec.cycle_sec, now) if (spec.show_ghost and full_sw) else None
     if prev_cycle is not None:
+        source, target = _quota_multiplier(prev_cycle.samples[-1]), _quota_multiplier(cur)
+        ratio = _quota_ratio(source, target) or 1.0
+        estimated = not isclose(ratio, 1.0)
         ghost_pts = []
         for s in prev_cycle.samples:
             mapped_t = t0 + (s.ts - prev_cycle.cycle_start)
             if t0 - 60 <= mapped_t <= right + 60:
-                ghost_pts.append((mapped_t, s.used_pct))
-        if len(ghost_pts) >= 2:
-            ax.plot([dt(t) for t, _ in ghost_pts], [u for _, u in ghost_pts],
-                    color=spec.color, lw=1.1, ls=(0, (4, 3)), alpha=0.35,
-                    drawstyle="steps-post", solid_joinstyle="miter", clip_on=False, zorder=3)
+                ghost_pts.append((mapped_t, s.used_pct * ratio))
+        if len(ghost_pts) >= 2 or (ghost_pts and estimated):
+            if len(ghost_pts) >= 2:
+                ax.plot([dt(t) for t, _ in ghost_pts], [u for _, u in ghost_pts],
+                        color=spec.color, lw=1.1, ls=(0, (4, 3)), alpha=0.35,
+                        drawstyle="steps-post", solid_joinstyle="miter", clip_on=False, zorder=3)
             end_t, end_u = ghost_pts[-1]
-            if prev_cycle.early_reset:
+            y_max = max(y_max, end_u)
+            if prev_cycle.early_reset or len(ghost_pts) == 1:
                 ax.plot([dt(end_t)], [end_u], marker="o", mfc=PANEL, mec=spec.color,
                         mew=1.2, ms=5, alpha=0.75, clip_on=False, zorder=3.5)
-            ghost_label = f"上周期 {prev_cycle.end_used:.0f}%"
+            reference = "切换前" if prev_cycle.plan_switch else "上周期"
+            if len(ghost_pts) == 1:
+                reference += "采样"
+            ghost_label = f"{reference} {prev_cycle.end_used:.0f}%"
+            if estimated:
+                ghost_label = f"{reference} ≈{prev_cycle.end_used * ratio:.1f}%（当时 {prev_cycle.end_used:.0f}%）"
             end_frac = (end_t - t0) / span if span > 0 else 0.5
             if end_frac > 0.72:
                 g_ha, g_dx = "right", -6
@@ -567,8 +626,12 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
                     bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.75))
 
     ax.set_xlim(dt(t0 - pad), dt(right + pad))
-    ax.set_ylim(0, 100)
-    ax.set_yticks(range(0, 101, 20))
+    if y_max > 100:
+        ax.set_ylim(0, y_max * 1.05)
+        ax.yaxis.set_major_locator(MaxNLocator(5))
+    else:
+        ax.set_ylim(0, 100)
+        ax.set_yticks(range(0, 101, 20))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}%"))
     ax.annotate("累计已用", (0, 1), xycoords="axes fraction", xytext=(-4, 4),
                 textcoords="offset points", color=MUTED, fontsize=7.5, va="bottom", ha="right")
@@ -633,4 +696,9 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
                 textcoords="offset points", color=FG, fontsize=14, fontweight="bold", va="bottom")
     ax.annotate("\n".join(spec.subtitle or []), (0, 1), xycoords="axes fraction", xytext=(0, 24),
                 textcoords="offset points", color=MUTED, fontsize=9.5, va="bottom", linespacing=1.5)
+    if any(_quota_multiplier(s) != _quota_multiplier(cur) for s in raw_sw) or (
+        prev_cycle and prev_cycle.rebased
+    ):
+        ax.annotate("历史用量按套餐倍率估算", (1, 1), xycoords="axes fraction", xytext=(0, 24),
+                    textcoords="offset points", ha="right", va="bottom", color=MUTED, fontsize=8)
     return bool(sw)

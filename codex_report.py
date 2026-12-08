@@ -14,7 +14,10 @@ def _series(account: CodexAccount, window: str, stored: Series) -> list[Sample]:
     sample = account.sample(window)
     if sample is None:
         return []
-    history = stored.get((sample.provider, sample.window), [])
+    # 本地日志没有可核对的账户身份，周图仅展示最新采样。
+    history = [] if window == "weekly" and account.key == "local-session" else stored.get(
+        (sample.provider, sample.window), []
+    )
     return [s for s in history if s.ts < sample.ts] + [sample]
 
 

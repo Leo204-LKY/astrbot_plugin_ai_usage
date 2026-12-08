@@ -88,6 +88,18 @@
         "default": 90,
         "hint": "单次执行 agy 命令的最长等待时间，超时后本次采集失败"
       },
+      "agy_weekly_account": {
+        "description": "Antigravity 周额度账户别名",
+        "type": "string",
+        "default": "",
+        "hint": "使用自定义别名区分登录账户，切换账户时一并更改。留空沿用旧历史，Gemini 周额度折算需要配置别名"
+      },
+      "agy_weekly_multipliers": {
+        "description": "Gemini 周额度倍率规则",
+        "type": "string",
+        "default": "",
+        "hint": "JSON 数组，每条填写 account（账户别名）、from（带时区的 ISO 时间）、multiplier（相对 Google AI Pro 的倍率）"
+      },
       "agy_interval_minutes": {
         "description": "后台采集间隔（分钟）",
         "type": "int",
@@ -249,6 +261,12 @@
         "type": "string",
         "default": "~/.codex",
         "hint": "在线查询不可用时，从此目录下的 sessions 日志读取最近一次使用记录"
+      },
+      "codex_weekly_multipliers": {
+        "description": "Codex 周额度倍率规则",
+        "type": "string",
+        "default": "",
+        "hint": "JSON 数组，每条填写 plan（如 plus、pro-100、pro-200）、from（带时区的 ISO 时间）、multiplier（相对同一基准的倍率）"
       },
       "codex_cache_seconds": {
         "description": "查询结果缓存（秒）",

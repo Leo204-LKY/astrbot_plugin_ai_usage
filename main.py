@@ -6,6 +6,8 @@
 """
 import asyncio
 from collections.abc import Mapping
+from dataclasses import replace
+from hashlib import sha256
 import time
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from . import agy_collectors, agy_report, codex_report, qwen_collectors, qwen_report
 from .codex_collectors import CACHE_SECONDS, CodexCollector, CodexSnapshot
 from .gate import check_permission, norm_qq
+from .quota import QuotaMultipliers
 from .store import Store
 
 PLUGIN_NAME = "astrbot_plugin_ai_usage"
@@ -27,7 +30,7 @@ PLUGIN_NAME = "astrbot_plugin_ai_usage"
     PLUGIN_NAME,
     "likey",
     "AI 额度监控与查询：/agy（含 Claude Code）、/qwen、/codex",
-    "1.0.3",
+    "1.1.0",
 )
 class UsagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -47,6 +50,7 @@ class UsagePlugin(Star):
             auth_dir=str(self._cfg("codex", "codex_auth_dir", "") or ""),
             proxy_url=str(self._cfg("codex", "codex_proxy_url", "") or ""),
             codex_home=str(self._cfg("codex", "codex_home", "~/.codex") or "~/.codex"),
+            weekly_multipliers=self._weekly_multipliers("codex", "codex_weekly_multipliers", "plan"),
         )
 
         # 千问部分：结果缓存
@@ -58,6 +62,12 @@ class UsagePlugin(Star):
         self._agy_errors: dict[str, str] = {}
         self._agy_skipped: dict[str, str] = {}
         self._agy_lock = asyncio.Lock()
+        self._agy_account = str(self._cfg("antigravity", "agy_weekly_account", "") or "").strip()
+        self._agy_weekly_suffix = (
+            "@" + sha256(self._agy_account.encode()).hexdigest()[:24] if self._agy_account else ""
+        )
+        self._agy_multipliers = self._weekly_multipliers("antigravity", "agy_weekly_multipliers", "account")
+        self._agy_weekly_collected = False
         self._agy_task: asyncio.Task | None = None
         if bool(self._cfg("antigravity", "agy_enable", False)) or bool(self._cfg("claude", "enable_claude", False)):
             self._agy_task = asyncio.create_task(self._agy_loop())
@@ -84,6 +94,13 @@ class UsagePlugin(Star):
         if isinstance(sec, Mapping) and key in sec:
             return sec[key]
         return self.config.get(key, default)
+
+    def _weekly_multipliers(self, section: str, key: str, identity: str) -> QuotaMultipliers | None:
+        try:
+            return QuotaMultipliers(str(self._cfg(section, key, "") or ""), identity)
+        except (ValueError, OverflowError):
+            logger.warning(f"[{section}] {key} 格式无效，周额度继续使用原始百分比")
+            return None
 
     def _has_explicit_prefix(self, event: AstrMessageEvent) -> bool:
         """这次唤醒是不是「带指令前缀」或「@/引用」，而不是私聊里光秃秃一句裸词。"""
@@ -357,10 +374,17 @@ class UsagePlugin(Star):
             now = time.time()
             for name, fn in self._agy_sources():
                 try:
-                    if min_gap and now - self.store.last_ts(name) < min_gap:
+                    needs_account_sample = (
+                        name == "antigravity" and self._agy_weekly_suffix and not self._agy_weekly_collected
+                    )
+                    if min_gap and not needs_account_sample and now - self.store.last_ts(name) < min_gap:
                         continue
                     samples = await fn()
+                    if name == "antigravity" and self._agy_weekly_suffix:
+                        samples = self._agy_weekly_samples(samples)
                     self.store.add(samples)
+                    if name == "antigravity":
+                        self._agy_weekly_collected = True
                     self._agy_errors.pop(name, None)
                     self._agy_skipped.pop(name, None)
                 except agy_collectors.SourceUnavailable as e:
@@ -375,6 +399,33 @@ class UsagePlugin(Star):
                 float(self._cfg("antigravity", "agy_retention_days", 30) or 30),
                 providers=("antigravity", "claude"),
             )
+
+    def _agy_weekly_samples(self, samples: list[agy_collectors.Sample]) -> list[agy_collectors.Sample]:
+        # 多个 Gemini 周额度桶无法确定是同一个共享池，保留原百分比。
+        shared_pool = sum(s.window == "gemini:weekly" for s in samples) == 1
+        out = []
+        for sample in samples:
+            if sample.window.endswith(":weekly"):
+                multiplier = None
+                if sample.window == "gemini:weekly" and shared_pool and self._agy_multipliers:
+                    multiplier = self._agy_multipliers.at(self._agy_account, sample.ts)
+                sample = replace(sample, window=sample.window + self._agy_weekly_suffix,
+                                 quota_multiplier=multiplier)
+            out.append(sample)
+        return out
+
+    def _agy_series(self) -> dict[tuple[str, str], list[agy_collectors.Sample]]:
+        stored = self.store.since(0, providers=("antigravity", "claude"))
+        out = {}
+        for (provider, window), series in stored.items():
+            base, sep, _ = window.partition("@")
+            if provider == "antigravity" and base.endswith(":weekly"):
+                if window != base + self._agy_weekly_suffix:
+                    continue
+                out[provider, base] = [replace(s, window=base) for s in series] if sep else series
+            else:
+                out[provider, window] = series
+        return out
 
     async def _agy_loop(self):
         await asyncio.sleep(8)
@@ -422,7 +473,7 @@ class UsagePlugin(Star):
         now = time.time()
         tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
         lookback = float(self._cfg("antigravity", "agy_rate_lookback_hours", 24) or 24)
-        series = self.store.since(0, providers=("antigravity", "claude"))
+        series = self._agy_series()
         analyses = agy_report.build_analyses(series, now, lookback)
 
         img_path = ""
@@ -472,8 +523,8 @@ class UsagePlugin(Star):
     async def _codex_collect_once(self, force: bool = False) -> CodexSnapshot:
         async with self._codex_lock:
             snapshot = await self._codex.collect(force=force)
-            last_ts = self.store.last_ts("codex")
-            samples = [sample for sample in snapshot.to_samples() if sample.ts > last_ts]
+            samples = [sample for sample in snapshot.to_samples()
+                       if sample.ts > self.store.last_ts(sample.provider, sample.window)]
             if samples:
                 self.store.add(samples)
             self.store.prune(self._codex_days(), providers=("codex",))
