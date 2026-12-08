@@ -28,3 +28,7 @@
 提交消息必须遵循约定式提交（Conventional Commits），使用 `类型(可选范围): 简短英文说明` 格式。常用类型包括 `feat`、`fix`、`docs` 和 `chore`，例如 `fix(codex): handle missing usage data`。
 
 PR 应说明改动原因、受影响的指令或配置及验证结果。有对应 issue 时附上链接，图卡有变化时附截图。提交前移除凭据、原始采集日志和本地数据库。
+
+## 更新日志
+
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，所有版本记录均基于仓库实际提交历史整理。

@@ -1,7 +1,5 @@
 # 更新日志（CHANGELOG）
 
-本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，所有版本记录均基于仓库实际提交历史整理。
-
 ## [1.1.1] - 2026-12-08
 
 ### 修复
