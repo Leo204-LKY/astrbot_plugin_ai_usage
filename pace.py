@@ -532,9 +532,7 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
     # 4. 主曲线与理论线
     if sw and cur is not None:
         if aw.idle:
-            # 空闲面板：仅画 0% 水平线，不画理论线和旧周期填色
-            ax.plot([dt(s.ts) for s in sw], [s.used_pct for s in sw], color=spec.color,
-                    lw=1.4, alpha=0.75, drawstyle="steps-post", clip_on=False, zorder=4)
+            # 未开始时只标记最新采样点，避免零用量实线贴在底部。
             ax.plot([dt(cur.ts)], [cur.used_pct], "o", color=spec.color, ms=4, clip_on=False, zorder=5)
         else:
             r = cur.resets_at

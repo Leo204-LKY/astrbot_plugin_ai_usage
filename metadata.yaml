@@ -4,7 +4,7 @@ short_desc: 多平台 AI 额度定时监控与可视化图表查询（Antigravit
 desc: |
   定时采集并可视化展示多平台 AI 工具的剩余额度与消耗趋势，支持通过 /agy、/qwen、/codex 指令输出精简文字摘要与手机竖屏趋势图卡。
   内置 7:3 周期均速 + 24 小时混合预测、预扣回吐平滑、上一周期参考虚线、提前重置识别与周期级数据留存保护；所有数据源默认关闭、按需开启，支持继承 AstrBot 管理员或自定义白名单权限控制。
-version: 1.1.0
+version: 1.1.1
 author: LKY
 repo: https://github.com/Leo204-LKY/astrbot_plugin_ai_usage
 astrbot_version: ">=4.9.2"
