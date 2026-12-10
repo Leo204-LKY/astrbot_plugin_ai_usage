@@ -80,7 +80,7 @@ def _group_key(name: str) -> tuple[str, str]:
     n = (name or "").lower()
     if "gemini" in n:
         return "gemini", "Gemini"
-    if "claude" in n or "gpt" in n:
+    if "claude" in n or "gpt" in n or "codex" in n:
         return "claude-gpt", "Claude+GPT"
     slug = re.sub(r"[^a-z0-9]+", "-", n).strip("-") or "default"
     return slug, name or "Default"
@@ -186,7 +186,7 @@ def parse_antigravity_text(text: str, now: float | None = None) -> list[Sample]:
             continue
         m = _TEXT_LINE.search(line)
         if not m:
-            if re.search(r"gemini|claude|gpt", line, re.I):
+            if re.search(r"gemini|claude|gpt|codex", line, re.I):
                 group = line
             continue
         label = m.group("label").strip()

@@ -26,7 +26,7 @@
 
 | 指令 | 别名 | 强制刷新参数 | 说明 |
 |---|---|---|---|
-| `/agy` | — | —（查询时按 180 秒防抖自动补采） | 查询 Antigravity（Gemini / Claude+GPT）5 小时与每周额度及趋势图；开启 `enable_claude` 后在文字摘要中同步展示 Claude Code 额度 |
+| `/agy` | — | —（查询时按 180 秒防抖自动补采） | 查询 Antigravity（Gemini / Claude+GPT）5 小时与每周额度及趋势图。开启 `enable_claude` 后同步展示 Claude Code 额度，有每周采样时附带趋势曲线 |
 | `/qwen` | `/qw`、`/qwen额度` | `/qwen 刷新`（或 `refresh` / `reload`） | 查询千问 Token Plan 额度、参考模型预估可用 Token 与月度消耗曲线；带刷新参数时跳过缓存强制重查 |
 | `/codex` | `/cx`、`/codex额度` | `/codex 刷新`（或 `refresh`） | 查询 Codex 5 小时 / 每周额度与生图窗口，绘制每周消耗趋势图；优先在线接口，不可用时自动回退本地 `~/.codex/sessions` 日志 |
 

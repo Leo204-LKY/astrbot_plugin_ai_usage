@@ -24,8 +24,8 @@ PROVIDER_ORDER = ["antigravity", "claude", "codex"]
 
 BIN_SEC = 2 * 3600                                # 柱状图每根柱代表的时长
 GROUPS = {  # key -> (标题, 主色)
-    "gemini": ("Gemini 模型", "#4f8cff"),
-    "claude-gpt": ("Claude / GPT 模型", "#d97757"),
+    "gemini": ("Gemini 模型", "#4285F4"),
+    "claude-gpt": ("Claude / GPT 模型", "#10A37F"),
 }
 GROUP_SHORT_NAMES = {
     "gemini": "Gemini",
@@ -179,20 +179,15 @@ def _subtitle(a5: Analysis | None, aw: Analysis | None, now: float) -> list[str]
     return lines
 
 
-def _draw_group(fig, ax, store_series, group, now, tz, lookback_h, days,
+def _draw_group(ax, title, color, icons, s5, sw, now, tz, lookback_h, days,
                 shared_xlim: tuple[float, float] | None = None) -> bool:
-    s5 = store_series.get(("antigravity", f"{group}:5h"), [])
-    sw = store_series.get(("antigravity", f"{group}:weekly"), [])
-    if not s5 and not sw:
-        return False
-    title, color = GROUPS.get(group, (group, "#4f8cff"))
     a5 = analyze(s5, now, lookback_h) if s5 else None
     aw = analyze(sw, now, lookback_h) if sw else None
     t0 = right = None
     if (aw is None or aw.idle) and shared_xlim is not None:
         t0, right = shared_xlim
     spec = PanelSpec(
-        title=f"Antigravity · {title}",
+        title=title,
         subtitle=_subtitle(a5, aw, now),
         color=color,
         cycle_sec=WEEK,
@@ -200,7 +195,7 @@ def _draw_group(fig, ax, store_series, group, now, tz, lookback_h, days,
         span_days=days,
         right=right,
         t0=t0,
-        icon_paths=GROUP_ICONS.get(group, ()),
+        icon_paths=icons,
     )
     return draw_panel(ax, sw, spec, now, tz, lookback_h)
 
@@ -209,15 +204,22 @@ def render_chart(store_series: dict[tuple[str, str], list[Sample]], now: float, 
                  lookback_h: float = 24, days: float = 7) -> str | None:
     """所有模型组竖向拼成一张适合手机竖屏的图。
     左轴：每周已用（折线）+ 理论已用（白线）；右轴：每个采集间隔的消耗（柱）；红色竖虚线：每周重置。"""
-    groups = [g for g in GROUPS
-              if store_series.get(("antigravity", f"{g}:weekly")) or store_series.get(("antigravity", f"{g}:5h"))]
-    if not groups:  # 没有 Antigravity 数据（例如没装 agy）就不出图
+    panels = []
+    for group, (title, color) in GROUPS.items():
+        s5 = store_series.get(("antigravity", f"{group}:5h"), [])
+        sw = store_series.get(("antigravity", f"{group}:weekly"), [])
+        if s5 or sw:
+            panels.append((f"Antigravity · {title}", color, GROUP_ICONS[group], s5, sw))
+    claude_weekly = store_series.get(("claude", "weekly"), [])
+    if claude_weekly:
+        claude_5h = store_series.get(("claude", "5h"), [])
+        panels.append(("Claude Code · 每周额度", "#D97757", ("claude.png",), claude_5h, claude_weekly))
+    if not panels:
         return None
 
     # 寻找首个活动周期面板的 X 轴范围，供空闲面板对齐「现在」竖线
     shared_xlim: tuple[float, float] | None = None
-    for g in groups:
-        sw = store_series.get(("antigravity", f"{g}:weekly"), [])
+    for _, _, _, _, sw in panels:
         if sw:
             aw = analyze(sw, now, lookback_h)
             if not aw.idle and aw.cur.resets_at:
@@ -230,12 +232,12 @@ def render_chart(store_series: dict[tuple[str, str], list[Sample]], now: float, 
 
     plt.rcParams["font.sans-serif"] = CJK_FONTS
     plt.rcParams["axes.unicode_minus"] = False
-    n = len(groups)
+    n = len(panels)
     axes_h, head, foot, gap = 3.0, 1.25, 0.52, 1.72  # 英寸：图高、顶部标题区、底部（双行刻度）、两图之间
     height = n * axes_h + head + foot + (n - 1) * gap
     fig, axes = plt.subplots(n, 1, figsize=(7.2, height), facecolor=BG, squeeze=False)
-    for ax, g in zip(axes[:, 0], groups):
-        _draw_group(fig, ax, store_series, g, now, tz, lookback_h, days, shared_xlim=shared_xlim)
+    for ax, (title, color, icons, s5, sw) in zip(axes[:, 0], panels):
+        _draw_group(ax, title, color, icons, s5, sw, now, tz, lookback_h, days, shared_xlim=shared_xlim)
     fig.subplots_adjust(left=0.095, right=0.905, top=1 - head / height, bottom=foot / height,
                         hspace=gap / axes_h)
     fig.savefig(out_path, dpi=150, facecolor=BG)

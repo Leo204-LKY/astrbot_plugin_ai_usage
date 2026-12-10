@@ -137,7 +137,7 @@ def render_chart(snapshot: CodexSnapshot, stored: Series, now: float, tz, out_pa
         fig = Figure(figsize=(7.2, height), facecolor=BG)
         FigureCanvasAgg(fig)
         ax = fig.subplots(1, 1)
-        spec = PanelSpec(title='Codex · 每周额度', subtitle=subtitle, color='#d97757',
+        spec = PanelSpec(title='Codex · 每周额度', subtitle=subtitle, color='#6366F1',
                          cycle_sec=cycle, bin_sec=7200,
                          span_days=cycle / 86400, icon_paths=('openai.png',))
         draw_panel(ax, weekly_series, spec, now, tz, lookback_h)
