@@ -1,5 +1,18 @@
 # 更新日志（CHANGELOG）
 
+## [1.2.0] - 2026-12-10
+
+### 新增
+
+- 新增 `/claude` 指令，可查询 Claude Code 的 5 小时、每周及模型专项额度，并绘制每周用量曲线。Claude Code 支持独立配置采集间隔、消耗速率统计窗口和采样保留天数，沿用已有采样。
+
+### 变更
+
+- `/agy` 只查询 Antigravity 额度，Claude Code 查询迁移至 `/claude`。
+- 更新 Codex、Antigravity Gemini 和 Antigravity Claude/Codex 额度曲线的主题色，Claude Code 曲线使用独立主题色。
+
+---
+
 ## [1.1.1] - 2026-12-08
 
 ### 修复
