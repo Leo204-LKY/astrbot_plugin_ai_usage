@@ -1,6 +1,7 @@
 """AI 额度监控与查询插件。
 
-/agy    反重力额度（可选附带 Claude Code 文字摘要），带图卡。
+/agy    反重力额度，带图卡。
+/claude Claude Code 额度，带图卡。
 /qwen   千问 Token Plan 额度，带图卡；别名 qw/qwen额度。
 /codex  Codex 5 小时、每周额度和生图窗口（支持本地会话离线兜底），带图卡。
 """
@@ -17,7 +18,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from . import agy_collectors, agy_report, codex_report, qwen_collectors, qwen_report
+from . import agy_collectors, agy_report, claude_collectors, claude_report, codex_report, qwen_collectors, qwen_report
 from .codex_collectors import CACHE_SECONDS, CodexCollector, CodexSnapshot
 from .gate import check_permission, norm_qq
 from .quota import QuotaMultipliers
@@ -29,7 +30,7 @@ PLUGIN_NAME = "astrbot_plugin_ai_usage"
 @register(
     PLUGIN_NAME,
     "likey",
-    "AI 额度监控与查询：/agy（含 Claude Code）、/qwen、/codex",
+    "AI 额度监控与查询：/agy、/claude、/qwen、/codex",
     "1.1.1",
 )
 class UsagePlugin(Star):
@@ -58,10 +59,11 @@ class UsagePlugin(Star):
         self._lock = asyncio.Lock()
         self._disabled_notified: set[str] = set()
 
-        # 反重力 + Claude Code 部分：后台采集
-        self._agy_errors: dict[str, str] = {}
-        self._agy_skipped: dict[str, str] = {}
-        self._agy_lock = asyncio.Lock()
+        # Antigravity 和 Claude Code 各自采集并记录状态。
+        self._quota_errors: dict[str, str] = {}
+        self._quota_skipped: dict[str, str] = {}
+        self._quota_locks = {"antigravity": asyncio.Lock(), "claude": asyncio.Lock()}
+        self._quota_card_lock = asyncio.Lock()
         self._agy_account = str(self._cfg("antigravity", "agy_weekly_account", "") or "").strip()
         self._agy_weekly_suffix = (
             "@" + sha256(self._agy_account.encode()).hexdigest()[:24] if self._agy_account else ""
@@ -69,8 +71,11 @@ class UsagePlugin(Star):
         self._agy_multipliers = self._weekly_multipliers("antigravity", "agy_weekly_multipliers", "account")
         self._agy_weekly_collected = False
         self._agy_task: asyncio.Task | None = None
-        if bool(self._cfg("antigravity", "agy_enable", False)) or bool(self._cfg("claude", "enable_claude", False)):
-            self._agy_task = asyncio.create_task(self._agy_loop())
+        if bool(self._cfg("antigravity", "agy_enable", False)):
+            self._agy_task = asyncio.create_task(self._quota_loop("antigravity", "agy"))
+        self._claude_task: asyncio.Task | None = None
+        if bool(self._cfg("claude", "enable_claude", False)):
+            self._claude_task = asyncio.create_task(self._quota_loop("claude", "claude"))
 
         # Codex 部分：后台采集
         self._codex_lock = asyncio.Lock()
@@ -353,51 +358,48 @@ class UsagePlugin(Star):
                 logger.error(f"[qwen] 发送失败: {e}")
         event.stop_event()
 
-    # ------------------------------------------------------------ 反重力 + Claude Code /agy
+    # ------------------------------------------------------------ Antigravity /agy 与 Claude Code /claude
 
-    def _agy_sources(self):
-        if bool(self._cfg("antigravity", "agy_enable", False)):
-            yield "antigravity", lambda: agy_collectors.collect_antigravity(
-                self._cfg("antigravity", "agy_command", "agy -p /usage --output-format json"),
-                float(self._cfg("antigravity", "agy_timeout", 90) or 90),
-                str(self.data_dir),
-                raw_log_dir=str(self.data_dir / "raw") if bool(self._cfg("antigravity", "keep_raw_log", True)) else None,
-                raw_log_days=int(self._cfg("antigravity", "raw_log_days", 30) or 30),
-            )
-        if bool(self._cfg("claude", "enable_claude", False)):
-            yield "claude", lambda: agy_collectors.collect_claude(
-                str(self._cfg("claude", "claude_credentials_path", "~/.claude/.credentials.json") or "~/.claude/.credentials.json")
-            )
+    async def _collect_agy(self) -> list[agy_collectors.Sample]:
+        samples = await agy_collectors.collect_antigravity(
+            self._cfg("antigravity", "agy_command", "agy -p /usage --output-format json"),
+            float(self._cfg("antigravity", "agy_timeout", 90) or 90),
+            str(self.data_dir),
+            raw_log_dir=str(self.data_dir / "raw") if bool(self._cfg("antigravity", "keep_raw_log", True)) else None,
+            raw_log_days=int(self._cfg("antigravity", "raw_log_days", 30) or 30),
+        )
+        return self._agy_weekly_samples(samples) if self._agy_weekly_suffix else samples
 
-    async def _agy_collect_all(self, min_gap: float = 0):
-        async with self._agy_lock:
-            now = time.time()
-            for name, fn in self._agy_sources():
-                try:
-                    needs_account_sample = (
-                        name == "antigravity" and self._agy_weekly_suffix and not self._agy_weekly_collected
-                    )
-                    if min_gap and not needs_account_sample and now - self.store.last_ts(name) < min_gap:
-                        continue
-                    samples = await fn()
-                    if name == "antigravity" and self._agy_weekly_suffix:
-                        samples = self._agy_weekly_samples(samples)
-                    self.store.add(samples)
-                    if name == "antigravity":
-                        self._agy_weekly_collected = True
-                    self._agy_errors.pop(name, None)
-                    self._agy_skipped.pop(name, None)
-                except agy_collectors.SourceUnavailable as e:
-                    if name not in self._agy_skipped:
-                        logger.info(f"[agy] 跳过 {name}: {e}")
-                    self._agy_skipped[name] = str(e)
-                    self._agy_errors.pop(name, None)
-                except Exception as e:
-                    self._agy_errors[name] = str(e)[:200]
-                    logger.warning(f"[agy] {name} 采集失败: {e}")
+    async def _collect_claude(self) -> list[agy_collectors.Sample]:
+        default = "~/.claude/.credentials.json"
+        path = str(self._cfg("claude", "claude_credentials_path", default) or default)
+        return await claude_collectors.collect_claude(path)
+
+    async def _collect_quota(self, provider: str, command: str, min_gap: float = 0):
+        async with self._quota_locks[provider]:
+            is_agy = provider == "antigravity"
+            needs_account_sample = is_agy and self._agy_weekly_suffix and not self._agy_weekly_collected
+            if min_gap and not needs_account_sample and time.time() - self.store.last_ts(provider) < min_gap:
+                return
+            try:
+                collect = self._collect_agy if is_agy else self._collect_claude
+                self.store.add(await collect())
+                if is_agy:
+                    self._agy_weekly_collected = True
+                self._quota_errors.pop(provider, None)
+                self._quota_skipped.pop(provider, None)
+            except agy_collectors.SourceUnavailable as e:
+                if provider not in self._quota_skipped:
+                    logger.info(f"[{command}] 跳过采集: {e}")
+                self._quota_skipped[provider] = str(e)
+                self._quota_errors.pop(provider, None)
+            except Exception as e:
+                self._quota_errors[provider] = str(e)[:200]
+                self._quota_skipped.pop(provider, None)
+                logger.warning(f"[{command}] 采集失败: {e}")
             self.store.prune(
-                float(self._cfg("antigravity", "agy_retention_days", 30) or 30),
-                providers=("antigravity", "claude"),
+                float(self._cfg(provider, f"{command}_retention_days", 30) or 30),
+                providers=(provider,),
             )
 
     def _agy_weekly_samples(self, samples: list[agy_collectors.Sample]) -> list[agy_collectors.Sample]:
@@ -415,11 +417,11 @@ class UsagePlugin(Star):
         return out
 
     def _agy_series(self) -> dict[tuple[str, str], list[agy_collectors.Sample]]:
-        stored = self.store.since(0, providers=("antigravity", "claude"))
+        stored = self.store.since(0, providers=("antigravity",))
         out = {}
         for (provider, window), series in stored.items():
             base, sep, _ = window.partition("@")
-            if provider == "antigravity" and base.endswith(":weekly"):
+            if base.endswith(":weekly"):
                 if window != base + self._agy_weekly_suffix:
                     continue
                 out[provider, base] = [replace(s, window=base) for s in series] if sep else series
@@ -427,93 +429,73 @@ class UsagePlugin(Star):
                 out[provider, window] = series
         return out
 
-    async def _agy_loop(self):
+    async def _quota_loop(self, provider: str, command: str):
         await asyncio.sleep(8)
         while True:
-            interval = max(5.0, float(self._cfg("antigravity", "agy_interval_minutes", 30) or 30))
+            interval = max(5.0, float(self._cfg(provider, f"{command}_interval_minutes", 30) or 30))
             try:
-                await self._agy_collect_all()
+                await self._collect_quota(provider, command)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logger.error(f"[agy] 定时采集异常: {e}")
+                logger.error(f"[{command}] 定时采集异常: {e}")
             await asyncio.sleep(interval * 60)
 
     @filter.command("agy", priority=100)
     async def agy(self, event: AstrMessageEvent):
-        """用 /agy 查询反重力额度（开启 enable_claude 时同时展示 Claude Code 摘要）。"""
+        """查询 Antigravity 额度。"""
+        await self._quota_command(event, "agy", "antigravity", "agy_enable", "Antigravity")
+
+    @filter.command("claude", priority=100)
+    async def claude(self, event: AstrMessageEvent):
+        """查询 Claude Code 额度。"""
+        await self._quota_command(event, "claude", "claude", "enable_claude", "Claude Code")
+
+    async def _quota_command(self, event: AstrMessageEvent, command: str, provider: str,
+                             enable_key: str, name: str):
         if bool(self._cfg("general", "require_command_prefix", True)) and not self._has_explicit_prefix(event):
-            try:
-                logger.info(
-                    "[agy] 裸触发已忽略（无指令前缀，按普通消息处理）msg=%r sender=%s"
-                    % (str(event.message_str or "")[:40], event.get_sender_id())
-                )
-            except Exception:
-                pass
             return
-
-        sid, is_private = self._sender_ctx(event)
-        logger.info(
-            "[agy] 命中 msg=%r sender=%s private=%s"
-            % (str(event.message_str or "")[:40], sid, is_private)
-        )
-
         allowed, reason = self._check_access(event)
         if not allowed:
-            logger.info(f"[agy] /agy 被忽略：sender={norm_qq(sid) or '?'} reason={reason}")
-            await self._deny(event, "agy", reason)
+            await self._deny(event, command, reason)
             return
-
-        if not bool(self._cfg("antigravity", "agy_enable", False)) and not bool(self._cfg("claude", "enable_claude", False)):
-            await self._notify_disabled_once(event, "agy", "反重力与 Claude Code 额度采集均未启用")
+        if not bool(self._cfg(provider, enable_key, False)):
+            await self._notify_disabled_once(event, command, f"{name} 额度采集未启用（{enable_key}）。")
             return
-        self._disabled_notified.discard("agy")
+        self._disabled_notified.discard(command)
 
-        await self._agy_collect_all(min_gap=180)
+        await self._collect_quota(provider, command, min_gap=180)
         now = time.time()
         tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
-        lookback = float(self._cfg("antigravity", "agy_rate_lookback_hours", 24) or 24)
-        series = self._agy_series()
-        analyses = agy_report.build_analyses(series, now, lookback)
+        lookback = float(self._cfg(provider, f"{command}_rate_lookback_hours", 24) or 24)
+        if provider == "antigravity":
+            report, series = agy_report, self._agy_series()
+        else:
+            report, series = claude_report, self.store.since(0, providers=(provider,))
+        analyses = report.build_analyses(series, now, lookback)
+        error = self._quota_errors.get(provider, "")
+        skipped = self._quota_skipped.get(provider, "")
 
-        img_path = ""
-        if bool(self._cfg("general", "enable_image_card", True)):
-            try:
-                img_path = (
-                    await asyncio.to_thread(
-                        agy_report.render_chart,
-                        series,
-                        now,
-                        tz,
-                        str(self.data_dir / "agy_card.png"),
-                        lookback,
-                    )
-                    or ""
-                )
-            except Exception as e:
-                logger.error(f"[agy] 出图失败，只发文本: {e}")
-
-        sent = False
-        if img_path:
-            compact_text = agy_report.summary_text(
-                analyses, self._agy_errors, now, tz, self._agy_skipped, compact=True
-            )
-            try:
-                await event.send(
-                    event.chain_result([Comp.Plain(compact_text), Comp.Image.fromFileSystem(img_path)])
-                )
-                sent = True
-            except Exception as e:
-                logger.error(f"[agy] 发送失败，退回纯文本: {e}")
-        if not sent:
-            full_text = agy_report.summary_text(
-                analyses, self._agy_errors, now, tz, self._agy_skipped, compact=False
-            )
-            try:
-                await event.send(event.plain_result(full_text))
-            except Exception as e2:
-                logger.error(f"[agy] 纯文本也发不出去: {e2}")
-        event.stop_event()
+        try:
+            if bool(self._cfg("general", "enable_image_card", True)):
+                async with self._quota_card_lock:
+                    try:
+                        path = await asyncio.to_thread(
+                            report.render_chart, series, now, tz,
+                            str(self.data_dir / f"{command}_card.png"), lookback,
+                        )
+                        if path:
+                            text = report.summary_text(analyses, error, now, tz, skipped, compact=True)
+                            await event.send(event.chain_result([Comp.Plain(text), Comp.Image.fromFileSystem(path)]))
+                            return
+                    except Exception as e:
+                        logger.warning(f"[{command}] 图卡生成或发送失败，退回纯文本: {e}")
+            text = report.summary_text(analyses, error, now, tz, skipped)
+            await event.send(event.plain_result(text))
+        except Exception as e:
+            logger.error(f"[{command}] 文本发送失败: {e}")
+        finally:
+            event.stop_event()
 
     # ------------------------------------------------------------ Codex /codex
 
@@ -595,7 +577,7 @@ class UsagePlugin(Star):
             event.stop_event()
 
     async def terminate(self):
-        for task in (self._agy_task, self._qwen_task, self._codex_task):
+        for task in (self._agy_task, self._claude_task, self._qwen_task, self._codex_task):
             if not task:
                 continue
             task.cancel()

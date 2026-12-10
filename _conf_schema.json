@@ -9,7 +9,7 @@
         "description": "必须带指令前缀触发",
         "type": "bool",
         "default": true,
-        "hint": "开启后仅响应 /qwen、/agy、/codex 或 @/引用触发；关闭后私聊发裸词也会触发"
+        "hint": "开启后仅响应 /qwen、/agy、/claude、/codex 或 @/引用触发；关闭后私聊发裸词也会触发"
       },
       "enable_image_card": {
         "description": "发送额度图卡",
@@ -28,20 +28,20 @@
   "access": {
     "description": "权限与白名单",
     "type": "object",
-    "hint": "控制谁可以使用 /agy、/qwen、/codex 指令",
+    "hint": "控制谁可以使用 /agy、/claude、/qwen、/codex 指令",
     "collapsed": false,
     "items": {
       "admin_ids": {
         "description": "管理员 QQ 号",
         "type": "list",
         "default": [],
-        "hint": "每行填一个 QQ 号，对 /agy、/qwen、/codex 的私聊和群聊均生效；留空则仅白名单文件内用户可用（inherit 模式下仍放行 AstrBot 管理员）"
+        "hint": "每行填一个 QQ 号，对 /agy、/claude、/qwen、/codex 的私聊和群聊均生效；留空则仅白名单文件内用户可用（inherit 模式下仍放行 AstrBot 管理员）"
       },
       "gate_enabled": {
         "description": "启用白名单拦截",
         "type": "bool",
         "default": true,
-        "hint": "开启后按白名单模式限制 /agy、/qwen、/codex 的使用权限；关闭后所有人可用"
+        "hint": "开启后按白名单模式限制 /agy、/claude、/qwen、/codex 的使用权限；关闭后所有人可用"
       },
       "whitelist_source": {
         "description": "白名单模式",
@@ -54,7 +54,7 @@
         "description": "白名单文件路径",
         "type": "string",
         "default": "",
-        "hint": "用于 /agy、/qwen、/codex 的白名单文件路径；留空则自动使用 plugin_data/astrbot_plugin_ai_usage/work_whitelist.json"
+        "hint": "用于 /agy、/claude、/qwen、/codex 的白名单文件路径；留空则自动使用 plugin_data/astrbot_plugin_ai_usage/work_whitelist.json"
       },
       "deny_message": {
         "description": "无权限提示语",
@@ -104,7 +104,7 @@
         "description": "后台采集间隔（分钟）",
         "type": "int",
         "default": 30,
-        "hint": "定时采集反重力数据以绘制趋势曲线，最低 5 分钟（若启用 Claude Code 则共用此间隔）"
+        "hint": "定时采集反重力数据以绘制趋势曲线，最低 5 分钟"
       },
       "agy_rate_lookback_hours": {
         "description": "消耗速率统计窗口（小时）",
@@ -135,20 +135,38 @@
   "claude": {
     "description": "Claude Code",
     "type": "object",
-    "hint": "独立于 Antigravity，读取本机 Claude Code 凭据查询额度（开启后文字摘要随 /agy 一并展示）",
+    "hint": "读取本机 Claude Code 凭据，通过 /claude 查询额度和趋势图",
     "collapsed": true,
     "items": {
       "enable_claude": {
         "description": "启用 Claude Code 额度",
         "type": "bool",
         "default": false,
-        "hint": "开启后同步采集 Claude Code 额度，并在 /agy 文字摘要中一并展示"
+        "hint": "开启后支持 /claude 查询并自动采集 Claude Code 额度"
       },
       "claude_credentials_path": {
         "description": "Claude Code 凭据路径",
         "type": "string",
         "default": "~/.claude/.credentials.json",
         "hint": "本机 Claude Code 登录凭据文件位置，默认读取 ~/.claude/.credentials.json"
+      },
+      "claude_interval_minutes": {
+        "description": "后台采集间隔（分钟）",
+        "type": "int",
+        "default": 30,
+        "hint": "定时采集 Claude Code 额度数据，最低 5 分钟"
+      },
+      "claude_rate_lookback_hours": {
+        "description": "消耗速率统计窗口（小时）",
+        "type": "float",
+        "default": 24,
+        "hint": "用于预测 Claude Code 额度耗尽时间的近期参考窗口"
+      },
+      "claude_retention_days": {
+        "description": "采样数据保留天数",
+        "type": "int",
+        "default": 30,
+        "hint": "超过该天数的 Claude Code 历史采样点会自动清理"
       }
     }
   },

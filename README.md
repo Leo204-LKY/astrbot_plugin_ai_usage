@@ -26,7 +26,8 @@
 
 | 指令 | 别名 | 强制刷新参数 | 说明 |
 |---|---|---|---|
-| `/agy` | — | —（查询时按 180 秒防抖自动补采） | 查询 Antigravity（Gemini / Claude+GPT）5 小时与每周额度及趋势图。开启 `enable_claude` 后同步展示 Claude Code 额度，有每周采样时附带趋势曲线 |
+| `/agy` | — | —（查询时按 180 秒防抖自动补采） | 查询 Antigravity（Gemini / Claude+GPT）5 小时与每周额度及趋势图 |
+| `/claude` | — | —（查询时按 180 秒防抖自动补采） | 查询 Claude Code 的 5 小时、每周及模型专项额度，有每周采样时附带趋势曲线 |
 | `/qwen` | `/qw`、`/qwen额度` | `/qwen 刷新`（或 `refresh` / `reload`） | 查询千问 Token Plan 额度、参考模型预估可用 Token 与月度消耗曲线；带刷新参数时跳过缓存强制重查 |
 | `/codex` | `/cx`、`/codex额度` | `/codex 刷新`（或 `refresh`） | 查询 Codex 5 小时 / 每周额度与生图窗口，绘制每周消耗趋势图；优先在线接口，不可用时自动回退本地 `~/.codex/sessions` 日志 |
 
@@ -78,7 +79,7 @@
 3. 常用配置项与默认值：
    - `agy_command`：`"agy -p /usage --output-format json"`
    - `agy_timeout`：`90`（命令超时，单位秒）
-   - `agy_interval_minutes`：`30`（后台采集间隔，单位分钟，最低 5 分钟；启用 Claude Code 时共用此间隔）
+   - `agy_interval_minutes`：`30`（后台采集间隔，单位分钟，最低 5 分钟）
    - `agy_rate_lookback_hours`：`24`（消耗速率近期统计窗口，单位小时）
    - `agy_retention_days`：`30`（采样数据保留天数）
    - `keep_raw_log`：`true`（是否按天保存原始采集日志到 `raw/`）
@@ -88,7 +89,7 @@
 
 1. 在本机完成 Claude Code 登录，确认凭据文件存在（默认 `~/.claude/.credentials.json`）。
 2. 在 WebUI 中开启 `enable_claude`（默认 `false`），按需调整 `claude_credentials_path`（默认 `"~/.claude/.credentials.json"`）。
-3. 开启后将随 Antigravity 后台间隔同步采集，并在 `/agy` 文字摘要中一并展示。
+3. 发送 `/claude` 查询 Claude Code 额度。后台采集间隔 `claude_interval_minutes` 默认 30 分钟（最低 5 分钟），消耗速率统计窗口 `claude_rate_lookback_hours` 默认 24 小时，采样保留 `claude_retention_days` 默认 30 天。
 
 #### 千问 Token Plan（`qwen` 分组）
 
@@ -146,7 +147,7 @@
 
 ## 权限与防误触
 
-`/agy`、`/qwen`、`/codex` 全部统一使用本插件的 `access` 分组与 `general.require_command_prefix` 配置：
+`/agy`、`/claude`、`/qwen`、`/codex` 全部统一使用本插件的 `access` 分组与 `general.require_command_prefix` 配置：
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
@@ -182,8 +183,11 @@ astrbot_plugin_ai_usage/
 ├── store.py              # 周期感知 SQLite 多来源采样库
 ├── pace.py               # 7:3 混合预测、逆向结算与统一绘图引擎
 ├── gate.py               # 插件内权限与白名单门禁
-├── agy_collectors.py     # Antigravity & Claude Code 采集器
-├── agy_report.py         # Antigravity & Claude Code 报告与图卡渲染
+├── agy_collectors.py     # Antigravity 采集器
+├── agy_report.py         # Antigravity 报告与图卡渲染
+├── claude_collectors.py  # Claude Code 采集器
+├── claude_report.py      # Claude Code 报告与图卡渲染
+├── quota_report.py       # 共用额度报告格式
 ├── qwen_collectors.py    # 千问 Token Plan 采集器
 ├── qwen_estimate.py      # 千问剩余额度折算可用 Token 估算
 ├── qwen_report.py        # 千问报告与月度图卡渲染

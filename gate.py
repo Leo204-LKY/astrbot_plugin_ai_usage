@@ -1,6 +1,6 @@
 """白名单门禁。
 
-统一控制 /agy、/qwen、/codex 的使用权限，仅读取 AstrBot 管理员状态与本插件本地配置，
+统一控制 /agy、/claude、/qwen、/codex 的使用权限，仅读取 AstrBot 管理员状态与本插件本地配置，
 不依赖其他第三方插件。判定顺序：
 
   1) 闸门关闭（whitelist_source=off 或 gate_enabled=false） -> 放行（gate_disabled）

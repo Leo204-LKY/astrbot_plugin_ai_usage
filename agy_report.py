@@ -15,12 +15,9 @@ from .pace import (
     PanelSpec,
     analyze,
     draw_panel,
-    fmt_dur as _fmt_dur,
-    weekday_label as _wd,
 )
 
-PROVIDER_NAMES = {"antigravity": "Antigravity", "claude": "Claude Code", "codex": "Codex"}
-PROVIDER_ORDER = ["antigravity", "claude", "codex"]
+from .quota_report import format_quota_lines, weekly_subtitle
 
 BIN_SEC = 2 * 3600                                # 柱状图每根柱代表的时长
 GROUPS = {  # key -> (标题, 主色)
@@ -40,50 +37,16 @@ GROUP_ICONS = {
 # ---------------------------------------------------------------- 文字
 
 
-def _format_provider_lines(p: str, analyses: dict[str, list[Analysis]], errors: dict[str, str],
-                           skipped: dict[str, str], now: float, tz) -> list[str]:
-    lines = [f"\n【{PROVIDER_NAMES[p]}】"]
-    if p in skipped and p not in analyses:
-        lines.append(f"ℹ️ {skipped[p]}，已跳过")
-    if p in errors:
-        lines.append(f"⚠️ 采集失败：{errors[p]}")
-    for a in analyses.get(p, []):
-        c = a.cur
-        parts = [f"{c.label.split(' · ', 1)[-1] if p != 'antigravity' else c.label}：剩 {100 - c.used_pct:.0f}%"]
-        if a.idle:
-            parts.append("⏸未开始（首次使用后开始计时）")
-            lines.append(" | ".join(parts))
-            continue
-        if a.ideal is not None:
-            diff = c.used_pct - a.ideal
-            flag = "🔴" if diff > 10 else "🟡" if diff > 0 else "🟢"
-            parts.append(f"{flag}理论 {a.ideal:.0f}% / 实际 {c.used_pct:.0f}%")
-        if a.early_reset:
-            parts.append("⚡提前重置")
-        if c.resets_at:
-            parts.append(f"{_fmt_dur(c.resets_at - now)}后重置")
-        if c.used_pct >= 99.5:
-            parts.append("❌已用完")
-        elif a.eta:
-            eh = datetime.fromtimestamp(round(a.eta / 3600) * 3600, tz)
-            parts.append(f"⏳预计{_wd(eh)}{eh:%H}:00耗尽")
-        elif a.rate is not None and c.resets_at:
-            parts.append("重置前用不完")
-        lines.append(" | ".join(parts))
-    return lines
-
-
-def summary_text(analyses: dict[str, list[Analysis]], errors: dict[str, str], now: float, tz,
-                 skipped: dict[str, str] | None = None, compact: bool = False) -> str:
-    skipped = skipped or {}
+def summary_text(analyses: list[Analysis], error: str, now: float, tz,
+                 skipped: str = "", compact: bool = False) -> str:
+    lines = [f"📊 Antigravity · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}"]
+    if skipped and not analyses:
+        lines.append(f"ℹ️ {skipped}，已跳过")
+    if error:
+        lines.append(f"⚠️ 采集失败：{error}")
     if compact:
-        lines = [f"📊 Antigravity · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}"]
-        if "antigravity" in skipped and "antigravity" not in analyses:
-            lines.append(f"ℹ️ {skipped['antigravity']}，已跳过")
-        if "antigravity" in errors:
-            lines.append(f"⚠️ 采集失败：{errors['antigravity']}")
         by_group: dict[str, dict[str, Analysis]] = {}
-        for a in analyses.get("antigravity", []):
+        for a in analyses:
             g, _, kind = a.cur.window.partition(":")
             by_group.setdefault(g, {})[kind or "weekly"] = a
         ordered_groups = [g for g in GROUPS if g in by_group] + [g for g in by_group if g not in GROUPS]
@@ -123,60 +86,21 @@ def summary_text(analyses: dict[str, list[Analysis]], errors: dict[str, str], no
                             s += " ❌已用完"
                         parts.append(s)
             lines.append(f"{glabel}：{' | '.join(parts)}")
-        for p in PROVIDER_ORDER:
-            if p == "antigravity":
-                continue
-            if p not in analyses and p not in errors and p not in skipped:
-                continue
-            lines.extend(_format_provider_lines(p, analyses, errors, skipped, now, tz))
-        if len(lines) == 1:
-            lines.append("暂无额度数据（没有启用任何数据源）")
-        return "\n".join(lines)
-
-    lines = [f"📊 AI 额度 · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}"]
-    for p in PROVIDER_ORDER:
-        if p not in analyses and p not in errors and p not in skipped:
-            continue
-        lines.extend(_format_provider_lines(p, analyses, errors, skipped, now, tz))
+    else:
+        lines.extend(format_quota_lines(analyses, now, tz))
     if len(lines) == 1:
-        lines.append("暂无额度数据（没有启用任何数据源）")
+        lines.append("暂无额度数据")
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------- 图表
-
-
-def build_analyses(store_series, now, lookback_h, max_age=6 * 3600) -> dict[str, list[Analysis]]:
-    out: dict[str, list[Analysis]] = {}
-    for (p, w), series in sorted(store_series.items()):
-        if not series or now - series[-1].ts > max_age:  # 太久没采到的窗口不显示
-            continue
-        out.setdefault(p, []).append(analyze(series, now, lookback_h))
-    for p in out:
-        out[p].sort(key=lambda a: (0 if a.cur.window.startswith("gemini") else 1, a.cur.window_sec))
+def build_analyses(store_series, now, lookback_h, max_age=6 * 3600) -> list[Analysis]:
+    out = [
+        analyze(series, now, lookback_h)
+        for (provider, _), series in sorted(store_series.items())
+        if provider == "antigravity" and series and now - series[-1].ts <= max_age
+    ]
+    out.sort(key=lambda a: (0 if a.cur.window.startswith("gemini") else 1, a.cur.window_sec))
     return out
-
-
-def _subtitle(a5: Analysis | None, aw: Analysis | None, now: float) -> list[str]:
-    """标题下面那两行灰字：每周一行、5小时一行。"""
-    lines = []
-    if aw:
-        c = aw.cur
-        s = f"每周  剩余 {100 - c.used_pct:.0f}%"
-        if aw.idle:
-            s += "  ·  未开始"
-        elif c.resets_at:
-            s += f"  ·  {_fmt_dur(c.resets_at - now)}后重置"
-        lines.append(s)
-    if a5:
-        c = a5.cur
-        s = f"5小时  剩余 {100 - c.used_pct:.0f}%"
-        if a5.idle:
-            s += "  ·  未开始"
-        elif c.resets_at:
-            s += f"  ·  {_fmt_dur(c.resets_at - now)}后重置"
-        lines.append(s)
-    return lines
 
 
 def _draw_group(ax, title, color, icons, s5, sw, now, tz, lookback_h, days,
@@ -188,7 +112,7 @@ def _draw_group(ax, title, color, icons, s5, sw, now, tz, lookback_h, days,
         t0, right = shared_xlim
     spec = PanelSpec(
         title=title,
-        subtitle=_subtitle(a5, aw, now),
+        subtitle=weekly_subtitle(a5, aw, now),
         color=color,
         cycle_sec=WEEK,
         bin_sec=BIN_SEC,
@@ -210,10 +134,6 @@ def render_chart(store_series: dict[tuple[str, str], list[Sample]], now: float, 
         sw = store_series.get(("antigravity", f"{group}:weekly"), [])
         if s5 or sw:
             panels.append((f"Antigravity · {title}", color, GROUP_ICONS[group], s5, sw))
-    claude_weekly = store_series.get(("claude", "weekly"), [])
-    if claude_weekly:
-        claude_5h = store_series.get(("claude", "5h"), [])
-        panels.append(("Claude Code · 每周额度", "#D97757", ("claude.png",), claude_5h, claude_weekly))
     if not panels:
         return None
 
