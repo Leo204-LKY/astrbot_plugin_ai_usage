@@ -18,7 +18,16 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from . import agy_collectors, agy_report, claude_collectors, claude_report, codex_report, qwen_collectors, qwen_report
+from . import (
+    agy_collectors,
+    agy_family,
+    agy_report,
+    claude_collectors,
+    claude_report,
+    codex_report,
+    qwen_collectors,
+    qwen_report,
+)
 from .codex_collectors import CACHE_SECONDS, CodexCollector, CodexSnapshot
 from .gate import check_permission, norm_qq
 from .quota import QuotaMultipliers
@@ -30,8 +39,8 @@ PLUGIN_NAME = "astrbot_plugin_ai_usage"
 @register(
     PLUGIN_NAME,
     "likey",
-    "AI 额度监控与查询：/agy、/claude、/qwen、/codex",
-    "1.2.2",
+    "AI 额度监控与查询：/agy（支持家庭共享池）、/claude、/qwen、/codex",
+    "1.3.0",
 )
 class UsagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -70,6 +79,21 @@ class UsagePlugin(Star):
         )
         self._agy_multipliers = self._weekly_multipliers("antigravity", "agy_weekly_multipliers", "account")
         self._agy_weekly_collected = False
+        self._agy_family_cfg, family_warnings = agy_family.FamilyConfig.from_raw(
+            enabled=bool(self._cfg("antigravity", "agy_family_enable", False)),
+            relay_url=str(self._cfg("antigravity", "agy_family_relay_url", "") or ""),
+            relay_key=str(self._cfg("antigravity", "agy_family_relay_key", "") or ""),
+            proxy_url=str(self._cfg("antigravity", "agy_family_relay_proxy", "") or ""),
+            aliases_json=str(self._cfg("antigravity", "agy_family_aliases", "") or ""),
+            colors_json=str(self._cfg("antigravity", "agy_family_colors", "") or ""),
+            token_weights_json=str(self._cfg("antigravity", "agy_family_token_weights", "") or ""),
+            sync_lag_minutes=self._cfg("antigravity", "agy_family_sync_lag_minutes", 45),
+        )
+        for w in family_warnings:
+            logger.warning(f"[agy] {w}")
+        if self._agy_family_cfg.enabled and not self._agy_family_cfg.is_active:
+            logger.warning("[agy] 已开启 agy_family_enable，但 agy_family_relay_url 或 agy_family_relay_key 为空")
+        self._agy_relay = agy_family.RelayClient(self._agy_family_cfg)
         self._agy_task: asyncio.Task | None = None
         if bool(self._cfg("antigravity", "agy_enable", False)):
             self._agy_task = asyncio.create_task(self._quota_loop("antigravity", "agy"))
@@ -435,6 +459,13 @@ class UsagePlugin(Star):
             interval = max(5.0, float(self._cfg(provider, f"{command}_interval_minutes", 30) or 30))
             try:
                 await self._collect_quota(provider, command)
+                if provider == "antigravity" and self._agy_family_cfg.is_active:
+                    sync_res = await self._agy_relay.sync_to_store(self.store, min_gap=0)
+                    if not sync_res.ok and sync_res.error:
+                        logger.warning(f"[agy] 家庭中转定时同步异常: {sync_res.error}")
+                    self.store.prune_family_events(
+                        float(self._cfg("antigravity", "agy_retention_days", 30) or 30)
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -443,8 +474,63 @@ class UsagePlugin(Star):
 
     @filter.command("agy", priority=100)
     async def agy(self, event: AstrMessageEvent):
-        """查询 Antigravity 额度。"""
-        await self._quota_command(event, "agy", "antigravity", "agy_enable", "Antigravity")
+        """查询 Antigravity 额度（支持 `/agy 刷新` 与家庭模式 `/agy 成员`）。"""
+        parts = [p.lower() for p in str(event.message_str or "").strip().split()[1:]]
+        force = any(p in ("刷新", "refresh", "reload") for p in parts)
+        members_view = any(p in ("成员", "members", "detail", "明细", "榜单") for p in parts)
+        if members_view:
+            await self._agy_members_command(event, force=force)
+            return
+        await self._quota_command(event, "agy", "antigravity", "agy_enable", "Antigravity", force=force)
+
+    async def _agy_members_command(self, event: AstrMessageEvent, *, force: bool = False):
+        if bool(self._cfg("general", "require_command_prefix", True)) and not self._has_explicit_prefix(event):
+            return
+        allowed, reason = self._check_access(event)
+        if not allowed:
+            await self._deny(event, "agy", reason)
+            return
+        if not bool(self._cfg("antigravity", "agy_enable", False)):
+            await self._notify_disabled_once(event, "agy", "Antigravity 额度采集未启用（agy_enable）。")
+            return
+        self._disabled_notified.discard("agy")
+
+        try:
+            if not self._agy_family_cfg.enabled:
+                await event.send(
+                    event.plain_result(
+                        "家庭共享池模式未启用。请在 WebUI 的 antigravity 分组中开启 agy_family_enable 并配置中转地址与密钥。"
+                    )
+                )
+                return
+            if not self._agy_family_cfg.is_active:
+                await event.send(
+                    event.plain_result(
+                        "家庭共享池配置不完整，请检查 antigravity 分组中的 agy_family_relay_url 与 agy_family_relay_key。"
+                    )
+                )
+                return
+
+            await self._collect_quota("antigravity", "agy", min_gap=0 if force else 180)
+            sync_res = await self._agy_relay.sync_to_store(self.store, min_gap=0 if force else 15)
+            now = time.time()
+            tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
+            series = self._agy_series()
+            breakdowns = agy_family.build_family_breakdowns(self.store, series, self._agy_family_cfg, now)
+            activity = agy_family.aggregate_member_activity(self.store, self._agy_family_cfg, now - 14 * 86400)
+            text = agy_report.members_detail_text(
+                breakdowns,
+                activity,
+                relay_error=sync_res.error if not sync_res.ok else "",
+                last_sync_ts=sync_res.synced_at or self._agy_relay.last_sync_ts,
+                now=now,
+                tz=tz,
+            )
+            await event.send(event.plain_result(text))
+        except Exception as e:
+            logger.error(f"[agy] 成员明细查询失败: {e}")
+        finally:
+            event.stop_event()
 
     @filter.command("claude", priority=100)
     async def claude(self, event: AstrMessageEvent):
@@ -452,7 +538,7 @@ class UsagePlugin(Star):
         await self._quota_command(event, "claude", "claude", "enable_claude", "Claude Code")
 
     async def _quota_command(self, event: AstrMessageEvent, command: str, provider: str,
-                             enable_key: str, name: str):
+                             enable_key: str, name: str, *, force: bool = False):
         if bool(self._cfg("general", "require_command_prefix", True)) and not self._has_explicit_prefix(event):
             return
         allowed, reason = self._check_access(event)
@@ -464,12 +550,21 @@ class UsagePlugin(Star):
             return
         self._disabled_notified.discard(command)
 
-        await self._collect_quota(provider, command, min_gap=180)
+        await self._collect_quota(provider, command, min_gap=0 if force else 180)
         now = time.time()
         tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
         lookback = float(self._cfg(provider, f"{command}_rate_lookback_hours", 24) or 24)
+        family_breakdowns = None
+        relay_warning = ""
         if provider == "antigravity":
             report, series = agy_report, self._agy_series()
+            if self._agy_family_cfg.is_active:
+                sync_res = await self._agy_relay.sync_to_store(self.store, min_gap=0 if force else 15)
+                if not sync_res.ok and sync_res.error:
+                    relay_warning = sync_res.error
+                family_breakdowns = agy_family.build_family_breakdowns(
+                    self.store, series, self._agy_family_cfg, now
+                )
         else:
             report, series = claude_report, self.store.since(0, providers=(provider,))
         analyses = report.build_analyses(series, now, lookback)
@@ -480,17 +575,36 @@ class UsagePlugin(Star):
             if bool(self._cfg("general", "enable_image_card", True)):
                 async with self._quota_card_lock:
                     try:
-                        path = await asyncio.to_thread(
-                            report.render_chart, series, now, tz,
-                            str(self.data_dir / f"{command}_card.png"), lookback,
-                        )
+                        if provider == "antigravity":
+                            path = await asyncio.to_thread(
+                                agy_report.render_chart, series, now, tz,
+                                str(self.data_dir / f"{command}_card.png"), lookback,
+                                family_breakdowns=family_breakdowns,
+                            )
+                        else:
+                            path = await asyncio.to_thread(
+                                report.render_chart, series, now, tz,
+                                str(self.data_dir / f"{command}_card.png"), lookback,
+                            )
                         if path:
-                            text = report.summary_text(analyses, error, now, tz, skipped, compact=True)
+                            if provider == "antigravity":
+                                text = agy_report.summary_text(
+                                    analyses, error, now, tz, skipped, compact=True,
+                                    family_breakdowns=family_breakdowns, relay_warning=relay_warning,
+                                )
+                            else:
+                                text = report.summary_text(analyses, error, now, tz, skipped, compact=True)
                             await event.send(event.chain_result([Comp.Plain(text), Comp.Image.fromFileSystem(path)]))
                             return
                     except Exception as e:
                         logger.warning(f"[{command}] 图卡生成或发送失败，退回纯文本: {e}")
-            text = report.summary_text(analyses, error, now, tz, skipped)
+            if provider == "antigravity":
+                text = agy_report.summary_text(
+                    analyses, error, now, tz, skipped,
+                    family_breakdowns=family_breakdowns, relay_warning=relay_warning,
+                )
+            else:
+                text = report.summary_text(analyses, error, now, tz, skipped)
             await event.send(event.plain_result(text))
         except Exception as e:
             logger.error(f"[{command}] 文本发送失败: {e}")
