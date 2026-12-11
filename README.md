@@ -2,7 +2,7 @@
 
 定时采集并查询多平台 AI 剩余额度，发送指令即可回复精简文字摘要与手机竖屏可视化趋势图卡。
 
-- **当前版本**：`v1.2.0`
+- **当前版本**：`v1.2.1`
 - **AstrBot 版本要求**：`>= 4.9.2`
 - **支持平台**：Antigravity（Gemini / Claude+GPT）、Claude Code、千问 Token Plan、Codex
 
