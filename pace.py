@@ -118,7 +118,22 @@ def same_window(a, b) -> bool:
     if a.used_pct < IDLE_PCT and b.used_pct < IDLE_PCT:
         return True  # 非滚动的 0% 点保持在原段内
     if b.used_pct < a.used_pct - DROP_PCT:
-        return False  # 用量明显回落 = 重置了，即使 reset_time 没变
+        # Antigravity 同一 reset_time 下可能出现超过 5% 的预扣返还：
+        # 若回落幅度不大（<=15%）且仍保持在原值一半及 5% 以上，视为同周期返还交给 settle_segment 抹平；
+        # 否则（回落到接近 0% 或大幅跌落）仍判定为提前重置。
+        same_reset = (
+            getattr(a, "provider", None) == "antigravity"
+            and a.resets_at is not None
+            and b.resets_at is not None
+            and abs(a.resets_at - b.resets_at) < 600
+        )
+        is_agy_refund = (
+            same_reset
+            and (a.used_pct - b.used_pct) <= 15.0
+            and b.used_pct >= max(5.0, a.used_pct * 0.5)
+        )
+        if not is_agy_refund:
+            return False  # 用量明显回落 = 重置了，即使 reset_time 没变
     if a.resets_at is None or b.resets_at is None:
         return a.resets_at is None and b.resets_at is None
     return abs(a.resets_at - b.resets_at) < 600
@@ -377,6 +392,27 @@ def nice_ceil(v: float) -> float:
 # ---------------------------------------------------------------- 画一个面板
 
 
+@dataclass(frozen=True)
+class OverlayCurve:
+    """叠加在周额度面板上的成员分账累计折线。"""
+
+    label: str
+    color: str
+    points: list[tuple[float, float]]
+    total_pct: float
+    share_pct: float
+    dashed: bool = False
+
+
+def legend_extra_inches(item_count: int, ncol: int = 2) -> float:
+    """估算面板下方成员图例所需的额外高度（英寸）。"""
+    if item_count <= 0:
+        return 0.0
+    cols = max(1, int(ncol))
+    rows = (item_count + cols - 1) // cols
+    return 0.28 + rows * 0.24
+
+
 @dataclass
 class PanelSpec:
     title: str                       # 大标题，例如 "Qwen Token Plan · 月度额度"
@@ -390,6 +426,10 @@ class PanelSpec:
     t0: float | None = None          # 可选：显式指定 X 轴左端（多面板对齐用）
     show_ghost: bool = True          # 是否叠加显示上一有效周期的虚线参考曲线
     icon_paths: tuple[str | Path, ...] = ()  # 可选：标题左侧图标路径（支持文件名或绝对路径）
+    overlay_curves: tuple[OverlayCurve, ...] = ()  # 可选：家庭成员分色累计折线
+    dim_background: bool = False     # 叠加多成员折线时调淡红绿填色与柱状图
+    legend_cols: int = 2             # 成员图例列数
+    total_legend_label: str = ""     # 图例中的总曲线名称（如 "全家总计"）
 
 
 def resolve_icon_path(icon: str | Path) -> Path | None:
@@ -516,7 +556,7 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
     if bars:
         ax2.bar([dt(t) for t, _ in bars], [d for _, d in bars],
                 width=spec.bin_sec / 86400 * 0.78, align="edge",
-                color=spec.color, alpha=0.4, linewidth=0)
+                color=spec.color, alpha=0.15 if spec.dim_background else 0.4, linewidth=0)
         vals = sorted(d for _, d in bars if d > 0)
         max_bar = vals[-1] if vals else 0.0
         p95 = vals[int(len(vals) * 0.95) - 1] if len(vals) >= 10 else max_bar
@@ -578,14 +618,101 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
                             [(a0 - r + spec.cycle_sec) / spec.cycle_sec * 100,
                              (a1 - r + spec.cycle_sec) / spec.cycle_sec * 100],
                             color="white", lw=1.1, alpha=0.85, zorder=3)
-                    fill_pace(ax, sw, r, spec.cycle_sec, max(a0, sw[0].ts), a1, dt, 0.2)
+                    fill_pace(ax, sw, r, spec.cycle_sec, max(a0, sw[0].ts), a1, dt,
+                              0.08 if spec.dim_background else 0.2)
                 if r > now and aw.ideal is not None:
                     ax.plot([dt(now), dt(r)], [aw.ideal, 100], color="white", lw=1, alpha=0.25, ls=(0, (2, 3)), zorder=3)
 
             # 当前周期实际折线（贴顶 100% 时不能被裁掉一半，所以 clip_on=False）
+            total_lw = 2.0 if spec.overlay_curves else 1.7
             ax.plot([dt(s.ts) for s in sw], [s.used_pct for s in sw], color=spec.color,
-                    lw=1.7, alpha=1.0, drawstyle="steps-post", solid_joinstyle="miter", clip_on=False, zorder=4)
+                    lw=total_lw, alpha=1.0, drawstyle="steps-post", solid_joinstyle="miter", clip_on=False, zorder=4.2)
             ax.plot([dt(cur.ts)], [cur.used_pct], "o", color=spec.color, ms=4.5, clip_on=False, zorder=5)
+
+            # 叠加家庭成员分色累计折线与图例
+            if spec.overlay_curves:
+                from matplotlib.lines import Line2D
+                from matplotlib.transforms import ScaledTranslation
+
+                legend_handles = []
+                if spec.total_legend_label:
+                    legend_handles.append(
+                        Line2D([0], [0], color=spec.color, lw=2.0,
+                               label=f"{spec.total_legend_label} {cur.used_pct:.1f}%")
+                    )
+                for curve in spec.overlay_curves:
+                    pts = [(t, u) for t, u in curve.points if t0 - 60 <= t <= right + 60]
+                    ls = (0, (3.5, 2.5)) if curve.dashed else "-"
+                    lw = 1.25 if curve.dashed else 1.55
+                    alpha = 0.82 if curve.dashed else 0.95
+                    if pts:
+                        ax.plot(
+                            [dt(t) for t, _ in pts],
+                            [u for _, u in pts],
+                            color=curve.color,
+                            lw=lw,
+                            ls=ls,
+                            alpha=alpha,
+                            drawstyle="steps-post",
+                            solid_joinstyle="miter",
+                            clip_on=False,
+                            zorder=4.6,
+                        )
+                        if curve.dashed:
+                            ax.plot(
+                                [dt(pts[-1][0])],
+                                [pts[-1][1]],
+                                "o",
+                                mfc=PANEL,
+                                mec=curve.color,
+                                mew=1.2,
+                                ms=3.6,
+                                clip_on=False,
+                                zorder=5.1,
+                            )
+                        else:
+                            ax.plot(
+                                [dt(pts[-1][0])],
+                                [pts[-1][1]],
+                                "o",
+                                color=curve.color,
+                                ms=3.6,
+                                clip_on=False,
+                                zorder=5.2,
+                            )
+                    legend_handles.append(
+                        Line2D(
+                            [0],
+                            [0],
+                            color=curve.color,
+                            lw=lw,
+                            ls=ls,
+                            alpha=alpha,
+                            label=f"{curve.label} {curve.total_pct:.1f}% ({curve.share_pct:.0f}%)",
+                        )
+                    )
+                if legend_handles:
+                    legend_trans = (
+                        ax.transAxes + ScaledTranslation(0.0, -40.0 / 72.0, ax.figure.dpi_scale_trans)
+                    )
+                    leg = ax.legend(
+                        handles=legend_handles,
+                        loc="upper left",
+                        bbox_to_anchor=(0.0, 0.0),
+                        bbox_transform=legend_trans,
+                        ncol=max(1, spec.legend_cols),
+                        frameon=True,
+                        facecolor=PANEL,
+                        edgecolor=GRID,
+                        framealpha=0.95,
+                        fontsize=8.2,
+                        labelcolor=FG,
+                        handlelength=1.8,
+                        columnspacing=1.2,
+                        handletextpad=0.55,
+                        borderpad=0.5,
+                    )
+                    leg.set_zorder(8)
 
             # 重置虚线贴在图边缘时，保留完整线宽。
             reset_label = None

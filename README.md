@@ -2,9 +2,9 @@
 
 定时采集并查询多平台 AI 剩余额度，发送指令即可回复精简文字摘要与手机竖屏可视化趋势图卡。
 
-- **当前版本**：`v1.2.2`
+- **当前版本**：`v1.3.0`
 - **AstrBot 版本要求**：`>= 4.9.2`
-- **支持平台**：Antigravity（Gemini / Claude+GPT）、Claude Code、千问 Token Plan、Codex
+- **支持平台**：Antigravity（Gemini / Claude+GPT，支持家庭共享池多成员分色折线）、Claude Code、千问 Token Plan、Codex
 
 ---
 
@@ -24,9 +24,9 @@
 
 ## 指令一览
 
-| 指令 | 别名 | 强制刷新参数 | 说明 |
+| 指令 | 别名 | 强制刷新 / 扩展参数 | 说明 |
 |---|---|---|---|
-| `/agy` | — | —（查询时按 180 秒防抖自动补采） | 查询 Antigravity（Gemini / Claude+GPT）5 小时与每周额度及趋势图 |
+| `/agy` | — | `/agy 刷新`（或 `refresh` / `reload`）<br>`/agy 成员`（或 `members` / `明细` / `榜单`） | 查询 Antigravity（Gemini / Claude+GPT）5 小时与每周额度及趋势图；开启家庭模式后叠加各成员分色折线与图例，`/agy 成员` 查看各成员本周明细与活跃状态 |
 | `/claude` | — | —（查询时按 180 秒防抖自动补采） | 查询 Claude Code 的 5 小时、每周及模型专项额度，有每周采样时附带趋势曲线 |
 | `/qwen` | `/qw`、`/qwen额度` | `/qwen 刷新`（或 `refresh` / `reload`） | 查询千问 Token Plan 额度、参考模型预估可用 Token 与月度消耗曲线；带刷新参数时跳过缓存强制重查 |
 | `/codex` | `/cx`、`/codex额度` | `/codex 刷新`（或 `refresh`） | 查询 Codex 5 小时 / 每周额度与生图窗口，绘制每周消耗趋势图；优先在线接口，不可用时自动回退本地 `~/.codex/sessions` 日志 |
@@ -84,6 +84,12 @@
    - `agy_retention_days`：`30`（采样数据保留天数）
    - `keep_raw_log`：`true`（是否按天保存原始采集日志到 `raw/`）
    - `raw_log_days`：`30`（原始日志保留天数）
+4. **家庭共享周额度多成员监测（可选）**：
+   - 配合独立中转后端 `agy-family-relay` 与成员端 Antigravity 插件 `agy-family-usage` 使用：
+     - 本机 `agy` 照旧定时查官方「全家总百分比（总表）」；
+     - 家庭成员在各自的一台或多台电脑上安装 Antigravity 插件并填写相同成员名（自动合并多设备，仅上报脱敏 Token 计数）；
+     - 在 WebUI 的 `antigravity` 分组中开启 `agy_family_enable`，填入 `agy_family_relay_url` 与 `agy_family_relay_key`（可选配置 `agy_family_aliases` 合并别名、`agy_family_colors` 指定折线颜色、`agy_family_sync_lag_minutes` 延迟容忍窗口）。
+   - 每次生成 `/agy` 图卡前会先对总表执行逆向结算抹平「多扣后返还」尖峰，再动态重算各成员分账曲线，支持离线补传自动校正；未装插件的消耗归入灰色虚线「未追踪」（低于 0.5% 自动隐藏）。
 
 #### Claude Code（`claude` 分组）
 
@@ -184,7 +190,8 @@ astrbot_plugin_ai_usage/
 ├── pace.py               # 7:3 混合预测、逆向结算与统一绘图引擎
 ├── gate.py               # 插件内权限与白名单门禁
 ├── agy_collectors.py     # Antigravity 采集器
-├── agy_report.py         # Antigravity 报告与图卡渲染
+├── agy_family.py         # Antigravity 家庭共享池中转同步与区间分账引擎
+├── agy_report.py         # Antigravity 报告与多成员折线图卡渲染
 ├── claude_collectors.py  # Claude Code 采集器
 ├── claude_report.py      # Claude Code 报告与图卡渲染
 ├── quota_report.py       # 共用额度报告格式

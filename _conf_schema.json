@@ -129,6 +129,54 @@
         "type": "int",
         "default": 30,
         "hint": "超过该天数的原始日志文件会自动删除"
+      },
+      "agy_family_enable": {
+        "description": "启用家庭共享池多成员监测",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后从独立中转服务拉取各家庭成员设备的脱敏用量，在 /agy 周图卡中叠加各成员分色折线，并启用 /agy 成员 明细指令"
+      },
+      "agy_family_relay_url": {
+        "description": "家庭中转服务地址",
+        "type": "string",
+        "default": "",
+        "hint": "独立中转后端的根地址，例如 https://relay.example.com 或 http://127.0.0.1:8787"
+      },
+      "agy_family_relay_key": {
+        "description": "家庭中转读取密钥",
+        "type": "string",
+        "default": "",
+        "hint": "中转服务配置的 READ_KEY（若未单独设置 READ_KEY，则填 FAMILY_KEY）"
+      },
+      "agy_family_relay_proxy": {
+        "description": "中转服务代理地址",
+        "type": "string",
+        "default": "",
+        "hint": "留空则直连；访问中转服务需要代理时填写，例如 http://127.0.0.1:7890"
+      },
+      "agy_family_aliases": {
+        "description": "成员别名合并映射",
+        "type": "string",
+        "default": "",
+        "hint": "可选 JSON 对象，将误填或不同别名合并到同一规范成员名，例如 {\"小明笔记本\": \"小明\", \"ming\": \"小明\"}"
+      },
+      "agy_family_colors": {
+        "description": "成员固定折线颜色",
+        "type": "string",
+        "default": "",
+        "hint": "可选 JSON 对象，为指定成员固定十六进制颜色，例如 {\"爸爸\": \"#FFB340\", \"妈妈\": \"#FF5CA8\"}"
+      },
+      "agy_family_token_weights": {
+        "description": "Token 分账权重（高级）",
+        "type": "string",
+        "default": "",
+        "hint": "可选 JSON 对象，调整并发拆分时的输入/缓存/输出权重；留空使用默认 {\"input\": 1.0, \"cache_read\": 0.1, \"output\": 5.0}"
+      },
+      "agy_family_sync_lag_minutes": {
+        "description": "官方扣费延迟容忍窗口（分钟）",
+        "type": "int",
+        "default": 45,
+        "hint": "用于对齐成员调用时间与官方总表扣费刷新之间的延迟，默认 45 分钟"
       }
     }
   },
