@@ -87,7 +87,7 @@ class UsagePlugin(Star):
             aliases_json=str(self._cfg("antigravity", "agy_family_aliases", "") or ""),
             colors_json=str(self._cfg("antigravity", "agy_family_colors", "") or ""),
             token_weights_json=str(self._cfg("antigravity", "agy_family_token_weights", "") or ""),
-            sync_lag_minutes=float(self._cfg("antigravity", "agy_family_sync_lag_minutes", 45) or 45),
+            sync_lag_minutes=self._cfg("antigravity", "agy_family_sync_lag_minutes", 45),
         )
         for w in family_warnings:
             logger.warning(f"[agy] {w}")

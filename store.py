@@ -27,6 +27,26 @@ class FamilyEvent:
     device_name: str = ""
     relay_id: int | None = None
     received_at: float = 0.0
+    relay_scope: str = ""
+
+
+_FAMILY_EVENTS_SCHEMA = """CREATE TABLE IF NOT EXISTS family_events(
+    relay_scope TEXT NOT NULL DEFAULT '',
+    relay_id INTEGER,
+    member TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
+    conv_hash TEXT NOT NULL,
+    step_index INTEGER NOT NULL,
+    ts REAL NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    model_group TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    received_at REAL NOT NULL,
+    UNIQUE(relay_scope, device_id, conv_hash, step_index)
+)"""
 
 
 class Store:
@@ -48,28 +68,7 @@ class Store:
                 self.db.execute("ALTER TABLE samples ADD COLUMN quota_multiplier REAL")
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_ts ON samples(provider, window, ts)")
 
-            self.db.execute(
-                """CREATE TABLE IF NOT EXISTS family_events(
-                    relay_id INTEGER,
-                    member TEXT NOT NULL,
-                    device_id TEXT NOT NULL,
-                    device_name TEXT NOT NULL DEFAULT '',
-                    conv_hash TEXT NOT NULL,
-                    step_index INTEGER NOT NULL,
-                    ts REAL NOT NULL,
-                    model TEXT NOT NULL DEFAULT '',
-                    model_group TEXT NOT NULL,
-                    input_tokens INTEGER NOT NULL DEFAULT 0,
-                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-                    output_tokens INTEGER NOT NULL DEFAULT 0,
-                    received_at REAL NOT NULL,
-                    UNIQUE(conv_hash, step_index)
-                )"""
-            )
-            self.db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_family_group_ts ON family_events(model_group, ts)"
-            )
-            self.db.execute("CREATE INDEX IF NOT EXISTS idx_family_ts ON family_events(ts)")
+            self._ensure_family_events_schema()
 
             self.db.execute(
                 """CREATE TABLE IF NOT EXISTS sync_state(
@@ -78,6 +77,49 @@ class Store:
                 )"""
             )
             self.db.commit()
+
+    def _ensure_family_events_schema(self) -> None:
+        """创建或平滑迁移 family_events，确保按 (relay_scope, device_id, conv_hash, step_index) 去重。"""
+        row = self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='family_events'"
+        ).fetchone()
+        if row is None:
+            self.db.execute(_FAMILY_EVENTS_SCHEMA)
+        else:
+            table_sql = str(row[0] or "")
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(family_events)")}
+            needs_migration = (
+                "relay_scope" not in cols
+                or "UNIQUE(relay_scope, device_id, conv_hash, step_index)" not in table_sql
+            )
+            if needs_migration:
+                self.db.execute("DROP TABLE IF EXISTS family_events_v2")
+                self.db.execute(
+                    _FAMILY_EVENTS_SCHEMA.replace("CREATE TABLE IF NOT EXISTS family_events", "CREATE TABLE family_events_v2", 1)
+                )
+                scope_expr = "relay_scope" if "relay_scope" in cols else "''"
+                self.db.execute(
+                    f"""INSERT OR IGNORE INTO family_events_v2(
+                            relay_scope, relay_id, member, device_id, device_name, conv_hash, step_index,
+                            ts, model, model_group,
+                            input_tokens, cache_read_tokens, output_tokens, received_at
+                        )
+                        SELECT {scope_expr}, relay_id, member, device_id, device_name, conv_hash, step_index,
+                               ts, model, model_group,
+                               input_tokens, cache_read_tokens, output_tokens, received_at
+                        FROM family_events"""
+                )
+                self.db.execute("DROP TABLE family_events")
+                self.db.execute("ALTER TABLE family_events_v2 RENAME TO family_events")
+
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_family_scope_group_ts "
+            "ON family_events(relay_scope, model_group, ts)"
+        )
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_family_scope_ts "
+            "ON family_events(relay_scope, ts)"
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -157,20 +199,22 @@ class Store:
 
     # ------------------------------------------------------------ 家庭成员事件与同步游标
 
-    def add_family_events(self, events: list[FamilyEvent]) -> int:
+    def add_family_events(self, events: list[FamilyEvent], *, relay_scope: str | None = None) -> int:
         if not events:
             return 0
         inserted = 0
         with self._lock:
             cur = self.db.cursor()
             for ev in events:
+                scope = ev.relay_scope if relay_scope is None else relay_scope
                 cur.execute(
                     """INSERT OR IGNORE INTO family_events(
-                           relay_id, member, device_id, device_name, conv_hash, step_index,
+                           relay_scope, relay_id, member, device_id, device_name, conv_hash, step_index,
                            ts, model, model_group,
                            input_tokens, cache_read_tokens, output_tokens, received_at
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
+                        scope,
                         ev.relay_id,
                         ev.member,
                         ev.device_id,
@@ -196,13 +240,18 @@ class Store:
         model_group: str | None,
         t0: float,
         t1: float,
+        *,
+        relay_scope: str | None = None,
     ) -> list[FamilyEvent]:
         sql = (
-            "SELECT relay_id, member, device_id, device_name, conv_hash, step_index, "
+            "SELECT relay_scope, relay_id, member, device_id, device_name, conv_hash, step_index, "
             "ts, model, model_group, input_tokens, cache_read_tokens, output_tokens, received_at "
             "FROM family_events WHERE ts >= ? AND ts <= ?"
         )
         args: list = [t0, t1]
+        if relay_scope is not None:
+            sql += " AND relay_scope = ?"
+            args.append(relay_scope)
         if model_group is not None:
             sql += " AND model_group = ?"
             args.append(model_group)
@@ -211,35 +260,39 @@ class Store:
             rows = self.db.execute(sql, args).fetchall()
         return [
             FamilyEvent(
-                relay_id=r[0],
-                member=r[1],
-                device_id=r[2],
-                device_name=r[3],
-                conv_hash=r[4],
-                step_index=int(r[5]),
-                ts=float(r[6]),
-                model=r[7],
-                model_group=r[8],
-                input_tokens=int(r[9]),
-                cache_read_tokens=int(r[10]),
-                output_tokens=int(r[11]),
-                received_at=float(r[12]),
+                relay_scope=r[0],
+                relay_id=r[1],
+                member=r[2],
+                device_id=r[3],
+                device_name=r[4],
+                conv_hash=r[5],
+                step_index=int(r[6]),
+                ts=float(r[7]),
+                model=r[8],
+                model_group=r[9],
+                input_tokens=int(r[10]),
+                cache_read_tokens=int(r[11]),
+                output_tokens=int(r[12]),
+                received_at=float(r[13]),
             )
             for r in rows
         ]
 
-    def family_device_activity(self, since_ts: float) -> list[dict]:
+    def family_device_activity(self, since_ts: float, *, relay_scope: str | None = None) -> list[dict]:
         """返回按 (member, device_id) 聚合的近期活跃信息，便于别名合并后精确统计设备数。"""
+        sql = (
+            "SELECT member, device_id, MAX(device_name), COUNT(*), "
+            "MAX(ts), MAX(received_at), "
+            "SUM(input_tokens), SUM(cache_read_tokens), SUM(output_tokens) "
+            "FROM family_events WHERE ts >= ?"
+        )
+        args: list = [since_ts]
+        if relay_scope is not None:
+            sql += " AND relay_scope = ?"
+            args.append(relay_scope)
+        sql += " GROUP BY member, device_id"
         with self._lock:
-            rows = self.db.execute(
-                """SELECT member, device_id, MAX(device_name), COUNT(*),
-                          MAX(ts), MAX(received_at),
-                          SUM(input_tokens), SUM(cache_read_tokens), SUM(output_tokens)
-                   FROM family_events
-                   WHERE ts >= ?
-                   GROUP BY member, device_id""",
-                (since_ts,),
-            ).fetchall()
+            rows = self.db.execute(sql, args).fetchall()
         return [
             {
                 "member": r[0],

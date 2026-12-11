@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import math
 import re
@@ -77,6 +78,14 @@ class FamilyConfig:
     def is_active(self) -> bool:
         return bool(self.enabled and self.relay_url and self.relay_key)
 
+    @property
+    def relay_scope(self) -> str:
+        """用于隔离不同中转服务/租户缓存事件的单向哈希标识（绝不落盘明文密钥）。"""
+        if not self.relay_url:
+            return ""
+        material = f"{self.relay_url}\n{self.relay_key}".encode("utf-8")
+        return sha256(material).hexdigest()[:24]
+
     @classmethod
     def from_raw(
         cls,
@@ -88,7 +97,7 @@ class FamilyConfig:
         aliases_json: str = "",
         colors_json: str = "",
         token_weights_json: str = "",
-        sync_lag_minutes: float = 45.0,
+        sync_lag_minutes: Any = 45.0,
     ) -> tuple["FamilyConfig", list[str]]:
         warnings: list[str] = []
 
@@ -122,7 +131,7 @@ class FamilyConfig:
             warnings.append(f"agy_family_token_weights 无效，已使用默认权重（{err}）")
         else:
             for key, attr in (("input", "in"), ("cache_read", "cache"), ("output", "out")):
-                if key in raw_weights:
+                if key in raw_weights and not isinstance(raw_weights[key], bool):
                     try:
                         val = float(raw_weights[key])
                         if math.isfinite(val) and val >= 0:
@@ -135,12 +144,19 @@ class FamilyConfig:
                     except (TypeError, ValueError):
                         pass
 
-        try:
-            lag_min = float(sync_lag_minutes)
-            if not math.isfinite(lag_min) or lag_min < 1:
-                lag_min = 45.0
-        except (TypeError, ValueError):
-            lag_min = 45.0
+        lag_min = 45.0
+        if sync_lag_minutes is not None and str(sync_lag_minutes).strip() != "":
+            if isinstance(sync_lag_minutes, bool):
+                warnings.append("agy_family_sync_lag_minutes 无效，已使用默认值 45 分钟")
+            else:
+                try:
+                    parsed_lag = float(sync_lag_minutes)
+                    if math.isfinite(parsed_lag) and parsed_lag >= 1:
+                        lag_min = parsed_lag
+                    else:
+                        warnings.append("agy_family_sync_lag_minutes 必须 >= 1，已使用默认值 45 分钟")
+                except (TypeError, ValueError):
+                    warnings.append("agy_family_sync_lag_minutes 格式无效，已使用默认值 45 分钟")
 
         cfg = cls(
             enabled=bool(enabled),
@@ -431,7 +447,7 @@ def build_family_breakdowns(
         c_start = (cur.resets_at - wsec) if cur.resets_at else raw_seg[0].ts
         t0 = min(c_start, raw_seg[0].ts) - cfg.sync_lag_sec
         t1 = cur.ts + EVENT_CLOCK_SLACK_SEC
-        evs = store.family_events_between(group, t0, t1)
+        evs = store.family_events_between(group, t0, t1, relay_scope=cfg.relay_scope)
         raw_by_group[group] = (sw, evs)
         for ev in evs:
             name = cfg.canonical_member(ev.member)
@@ -452,8 +468,8 @@ def aggregate_member_activity(
     cfg: FamilyConfig,
     since_ts: float,
 ) -> dict[str, dict[str, Any]]:
-    """按规范成员名聚合近期设备数、总事件数和最后同步/活跃时间（跨模型池）。"""
-    rows = store.family_device_activity(since_ts)
+    """按规范成员名聚合近期设备数、总事件数和最后同步/活跃时间（跨模型池，按当前中转隔离）。"""
+    rows = store.family_device_activity(since_ts, relay_scope=cfg.relay_scope)
     merged: dict[str, dict[str, Any]] = {}
     for row in rows:
         name = cfg.canonical_member(row["member"])
@@ -552,17 +568,14 @@ class RelayClient:
             if min_gap > 0 and self.last_sync_ts > 0 and (now - self.last_sync_ts) < min_gap:
                 return RelaySyncResult(ok=not self.last_error, error=self.last_error, synced_at=self.last_sync_ts)
 
-            # 中转地址变更时重置游标，避免沿用旧服务器的 id
-            saved_url = store.get_sync_state("relay_url", "")
-            if saved_url != self.cfg.relay_url:
-                store.set_sync_state("relay_url", self.cfg.relay_url)
-                store.set_sync_state("relay_after_id", "0")
+            # 按当前中转身份（单向哈希，不落盘明文密钥）隔离游标与缓存事件，切换中转或租户不会串数据
+            scope = self.cfg.relay_scope
+            cursor_key = f"relay_after_id:{scope}"
+            sync_ok_key = f"relay_last_sync_ok:{scope}"
+            try:
+                cursor = max(0, int(store.get_sync_state(cursor_key, "0") or "0"))
+            except ValueError:
                 cursor = 0
-            else:
-                try:
-                    cursor = max(0, int(store.get_sync_state("relay_after_id", "0") or "0"))
-                except ValueError:
-                    cursor = 0
 
             headers = {
                 "Authorization": f"Bearer {self.cfg.relay_key}",
@@ -586,6 +599,7 @@ class RelayClient:
                             continue
                         batch.append(
                             FamilyEvent(
+                                relay_scope=scope,
                                 relay_id=int(item["id"]) if item.get("id") is not None else None,
                                 member=str(item.get("member") or "").strip(),
                                 device_id=str(item.get("device_id") or "").strip(),
@@ -604,19 +618,19 @@ class RelayClient:
 
                     fetched_total += len(batch)
                     if batch:
-                        inserted_total += store.add_family_events(batch)
+                        inserted_total += store.add_family_events(batch, relay_scope=scope)
 
                     next_id = int(data.get("next_after_id") or cursor)
                     if next_id > cursor:
                         cursor = next_id
-                        store.set_sync_state("relay_after_id", str(cursor))
+                        store.set_sync_state(cursor_key, str(cursor))
 
                     if not data.get("has_more") or not raw_events:
                         break
 
                 self.last_sync_ts = time.time()
                 self.last_error = ""
-                store.set_sync_state("relay_last_sync_ok", f"{self.last_sync_ts:.3f}")
+                store.set_sync_state(sync_ok_key, f"{self.last_sync_ts:.3f}")
                 return RelaySyncResult(
                     ok=True,
                     fetched=fetched_total,
