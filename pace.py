@@ -427,9 +427,53 @@ def load_icon_image(icon: str | Path, target_pt: float):
     return OffsetImage(arr, zoom=zoom, dpi_cor=True, interpolation="antialiased"), width_pt
 
 
+def _annotate_previous_usage(ax, text, xy, value_labels):
+    """在历史曲线终点附近找一个避开当前读数的位置。"""
+    from matplotlib.font_manager import FontProperties
+    from matplotlib.transforms import Affine2D, Bbox
+
+    font = FontProperties(size=7.5)
+
+    def label_position(renderer):
+        x, y = ax.transData.transform((ax.convert_xunits(xy[0]), xy[1]))
+        width, height, _ = renderer.get_text_width_height_descent(text, font, ismath=False)
+        height = max(height, renderer.points_to_pixels(font.get_size_in_points() * 1.1))
+        gap = renderer.points_to_pixels(6)
+        inset = renderer.points_to_pixels(3)
+        bounds = ax.bbox
+        occupied = []
+        for label in value_labels:
+            label.update_positions(renderer)
+            label.update_bbox_position_size(renderer)
+            occupied.append(label.get_bbox_patch().get_window_extent(renderer).padded(inset))
+
+        xs = [x + gap, x - gap - width]
+        if x > bounds.x0 + bounds.width * 0.72:
+            xs.reverse()
+        ys = [y + gap, y - gap - height]
+        if y > bounds.y0 + bounds.height * 0.88:
+            ys.reverse()
+        for box in occupied:
+            ys.extend((box.y1 + inset, box.y0 - height - inset))
+
+        for label_y in ys:
+            label_y = max(bounds.y0 + inset, min(label_y, bounds.y1 - height - inset))
+            for label_x in xs:
+                label_x = max(bounds.x0 + inset, min(label_x, bounds.x1 - width - inset))
+                candidate = Bbox.from_bounds(label_x, label_y, width, height)
+                if all(not candidate.overlaps(box) for box in occupied):
+                    return Affine2D().translate(label_x, label_y)
+        return Affine2D().translate(bounds.x0 + inset, bounds.y1 - height - inset)
+
+    ax.annotate(text, xy, xytext=(0, 0), textcoords=label_position, annotation_clip=False,
+                ha="left", va="bottom", color=MUTED, fontproperties=font, zorder=5,
+                bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.9))
+
+
 def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: float = 24) -> bool:
     """在一个 Axes 上画「理论 vs 实际」预测曲线。series 为空时只画空的坐标轴。"""
     import matplotlib.dates as mdates
+    from matplotlib.text import OffsetFrom
     from matplotlib.ticker import FuncFormatter, MaxNLocator, NullFormatter
 
     full_sw = list(series or [])
@@ -450,7 +494,6 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
         span = spec.span_days * 86400 if spec.span_days else (max(cur.window_sec, 86400) if cur else max(spec.cycle_sec, 86400))
         right = spec.right or (now + 3 * 3600)
         t0 = spec.t0 if spec.t0 is not None else (right - span)
-    pad = span * 0.025
 
     # 当前周期在视野内的采样（空闲面板只保留当前空闲段，不画旧周期）
     sw = [s for s in cur_seg if t0 - 60 <= s.ts <= right + 60] if cur_seg else []
@@ -483,15 +526,16 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
         ax2.tick_params(colors=spec.color, labelsize=8)
         bin_h = spec.bin_sec / 3600
         bin_label = f"每{bin_h:g}h新增" if bin_h >= 1 else f"每{spec.bin_sec / 60:g}m新增"
-        ax2.annotate(bin_label, (1, 1), xycoords="axes fraction", xytext=(4, 4),
+        ax2.annotate(bin_label, (1, 0), xycoords="axes fraction", xytext=(8, -18),
                      textcoords="offset points", color=spec.color, fontsize=7.5,
-                     va="bottom", ha="left")
+                     va="top", ha="left")
     else:
         ax2.set_yticks([])
         ax2.tick_params(right=False, labelright=False)
 
     # 3. 上周期虚线参考曲线（Scheme A：按相对偏移对齐到当前 X 轴，不填红/绿色）
     y_max = 100.0
+    ghost_label = None
     prev_cycle = find_prev_cycle(full_sw, spec.cycle_sec, now) if (spec.show_ghost and full_sw) else None
     if prev_cycle is not None:
         source, target = _quota_multiplier(prev_cycle.samples[-1]), _quota_multiplier(cur)
@@ -518,18 +562,9 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
             ghost_label = f"{reference} {prev_cycle.end_used:.0f}%"
             if estimated:
                 ghost_label = f"{reference} ≈{prev_cycle.end_used * ratio:.1f}%（当时 {prev_cycle.end_used:.0f}%）"
-            end_frac = (end_t - t0) / span if span > 0 else 0.5
-            if end_frac > 0.72:
-                g_ha, g_dx = "right", -6
-            else:
-                g_ha, g_dx = "left", 6
-            g_dy = -10 if end_u > 88 else 5
-            g_va = "top" if end_u > 88 else "bottom"
-            ax.annotate(ghost_label, (dt(end_t), end_u), xytext=(g_dx, g_dy),
-                        textcoords="offset points", ha=g_ha, va=g_va,
-                        color=MUTED, fontsize=7.5, alpha=0.85, zorder=4)
 
     # 4. 主曲线与理论线
+    value_labels = []
     if sw and cur is not None:
         if aw.idle:
             # 未开始时只标记最新采样点，避免零用量实线贴在底部。
@@ -552,7 +587,16 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
                     lw=1.7, alpha=1.0, drawstyle="steps-post", solid_joinstyle="miter", clip_on=False, zorder=4)
             ax.plot([dt(cur.ts)], [cur.used_pct], "o", color=spec.color, ms=4.5, clip_on=False, zorder=5)
 
-            # 预测：虚线 + 耗尽点的 ×（标签自适应防重叠）
+            # 重置虚线贴在图边缘时，保留完整线宽。
+            reset_label = None
+            if r and t0 <= r <= right:
+                reset_dt = dt(r)
+                ax.axvline(reset_dt, ymax=1.03, color=RESET_RED, ls="--", lw=1.2, alpha=0.85, clip_on=False)
+                reset_label = ax.annotate(day_hm(r), (reset_dt, 1), xycoords=("data", "axes fraction"),
+                                          xytext=(0, 5), textcoords="offset points",
+                                          color=RESET_RED, fontsize=8, va="bottom", ha="left")
+
+            # 预测：虚线 + 耗尽点的 ×，耗尽时间与重置时间在同一行
             if aw.rate and aw.rate > 0 and cur.used_pct < 99.5:
                 end = aw.eta or cur.resets_at
                 if end:
@@ -562,24 +606,21 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
                     if aw.eta and t0 <= aw.eta <= right:
                         ax.plot([dt(aw.eta)], [100], marker="X", color=RESET_RED, ms=8, clip_on=False, zorder=6)
                         eh = dt(round(aw.eta / 3600) * 3600)
-                        eta_frac = (aw.eta - t0) / span if span > 0 else 0.5
-                        if eta_frac < 0.78:
-                            e_ha, e_dx, e_dy = "left", 8, -14
-                        else:
-                            e_ha, e_dx, e_dy = "right", -14, -5
-                        ax.annotate(f"{weekday_label(eh)} {eh:%H}:00", (dt(aw.eta), 100), xytext=(e_dx, e_dy),
-                                    textcoords="offset points", ha=e_ha, va="top", color=RESET_RED, fontsize=8.5, zorder=7,
-                                    bbox=dict(boxstyle="round,pad=0.25", fc=PANEL, ec="none", alpha=0.88))
-
-            # 红色竖虚线：周期起点 / 下次重置；仅在右端（下次重置）标时间
-            if cur.resets_at:
-                for t, show_lbl in ((cur.resets_at - spec.cycle_sec, False), (cur.resets_at, True)):
-                    if t0 - 60 <= t <= right + 60:
-                        ax.axvline(dt(t), color=RESET_RED, ls="--", lw=1.2, alpha=0.85)
-                        if show_lbl:
-                            ax.annotate(day_hm(t), (dt(t), 1), xycoords=("data", "axes fraction"),
-                                        xytext=(-3, 3), textcoords="offset points",
-                                        color=RESET_RED, fontsize=8.5, va="bottom", ha="right")
+                        eta_frac = (aw.eta - t0) / span
+                        eta_ha = "center"
+                        if eta_frac < 0.12:
+                            eta_ha = "left"
+                        elif eta_frac > 0.88:
+                            eta_ha = "right"
+                        eta_offset, eta_coords = (0, 5), "offset points"
+                        if reset_label is not None and abs(r - aw.eta) < 0.2 * span:
+                            eta_ha = "right"
+                            eta_offset = (-6, 0)
+                            eta_coords = OffsetFrom(reset_label, (0, 0))
+                        ax.annotate(f"{weekday_label(eh)} {eh.hour}:00", (dt(aw.eta), 1),
+                                    xycoords=("data", "axes fraction"), xytext=eta_offset,
+                                    textcoords=eta_coords, ha=eta_ha, va="bottom",
+                                    color=RESET_RED, fontsize=8, zorder=7)
 
             # 当前时刻线旁标出理论 / 实际百分比（防重叠）
             if t0 <= now <= right:
@@ -600,30 +641,38 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
                     else:
                         y_idl = max(7.0, min(92.0, y_idl))
                         y_act = max(7.0, min(92.0, y_act))
-                    ax.annotate(f"理论 {aw.ideal:.0f}%", (dt(now), y_idl), xytext=(val_dx, 0),
-                                textcoords="offset points", ha=val_ha, va="center",
-                                color=FG, fontsize=8, alpha=0.9, zorder=6,
-                                bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.82))
+                    ideal_label = ax.annotate(f"理论 {aw.ideal:.0f}%", (dt(now), y_idl), xytext=(val_dx, 0),
+                                              textcoords="offset points", ha=val_ha, va="center",
+                                              color=FG, fontsize=8, alpha=0.9, zorder=6,
+                                              bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.82))
+                    value_labels.append(ideal_label)
                 else:
                     y_act = max(7.0, min(92.0, y_act))
-                ax.annotate(f"实际 {cur.used_pct:.0f}%", (dt(now), y_act), xytext=(val_dx, 0),
-                            textcoords="offset points", ha=val_ha, va="center",
-                            color=spec.color, fontsize=8, fontweight="bold", zorder=6,
-                            bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.82))
+                actual_label = ax.annotate(f"实际 {cur.used_pct:.0f}%", (dt(now), y_act), xytext=(val_dx, 0),
+                                           textcoords="offset points", ha=val_ha, va="center",
+                                           color=spec.color, fontsize=8, fontweight="bold", zorder=6,
+                                           bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.82))
+                value_labels.append(actual_label)
 
-    # 5. 当前时刻竖线 + "现在 HH:MM" 标签
+    if ghost_label is not None:
+        _annotate_previous_usage(ax, ghost_label, (dt(end_t), end_u), value_labels)
+
+    # 5. 当前时刻竖线，时间标签放在横轴日期刻度区
     ax.axvline(dt(now), color=MUTED, lw=0.9, alpha=0.65, zorder=3)
     if t0 <= now <= right:
         now_dt = dt(now)
-        now_frac = (now - t0) / span if span > 0 else 0.5
-        now_ha = "right" if now_frac > 0.85 else "left"
-        now_dx = -4 if now_ha == "right" else 4
-        ax.annotate(f"现在 {now_dt:%H:%M}", (dt(now), 0.97), xycoords=("data", "axes fraction"),
-                    xytext=(now_dx, 0), textcoords="offset points",
-                    color=MUTED, fontsize=7.5, va="top", ha=now_ha, zorder=6,
-                    bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.75))
+        now_frac = (now - t0) / span
+        now_ha, now_dx = "center", 0
+        if now_frac < 0.08:
+            now_ha, now_dx = "left", 3
+        elif now_frac > 0.92:
+            now_ha, now_dx = "right", -3
+        ax.annotate(f"{now_dt:%H:%M}", (dt(now), 0), xycoords=("data", "axes fraction"),
+                    xytext=(now_dx, -5), textcoords="offset points",
+                    color=FG, fontsize=8, va="top", ha=now_ha, zorder=6,
+                    bbox=dict(boxstyle="round,pad=0.25", fc=PANEL, ec="none"))
 
-    ax.set_xlim(dt(t0 - pad), dt(right + pad))
+    ax.set_xlim(dt(t0), dt(right))
     if y_max > 100:
         ax.set_ylim(0, y_max * 1.05)
         ax.yaxis.set_major_locator(MaxNLocator(5))
@@ -631,8 +680,8 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
         ax.set_ylim(0, 100)
         ax.set_yticks(range(0, 101, 20))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}%"))
-    ax.annotate("累计已用", (0, 1), xycoords="axes fraction", xytext=(-4, 4),
-                textcoords="offset points", color=MUTED, fontsize=7.5, va="bottom", ha="right")
+    ax.annotate("累计已用", (0, 0), xycoords="axes fraction", xytext=(-8, -18),
+                textcoords="offset points", color=MUTED, fontsize=7.5, va="top", ha="right")
 
     if span <= 9 * 86400:
         # 短周期（agy 一周）：0 点画分隔线，两行 "MM/DD\n周X" 写在当天正中（12 点）

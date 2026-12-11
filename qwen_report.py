@@ -666,7 +666,7 @@ def render_card(
 
     if spec:
         # 曲线区贴在图的最下方：下边留 X 轴刻度，上边留标题空间
-        ax = fig.add_axes([0.085, CHART_FOOT / height, 0.835, CHART_AX / height])
+        ax = fig.add_axes([0.085, CHART_FOOT / height, 0.82, CHART_AX / height])
         try:
             pace_mod.draw_panel(ax, series, spec, now, tz)
         except Exception:
