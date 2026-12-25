@@ -21,7 +21,7 @@
         "description": "显示时区",
         "type": "string",
         "default": "Asia/Shanghai",
-        "hint": "报告和图卡中时间使用的时区，例如 Asia/Shanghai"
+        "hint": "文字报告、图卡和重置提醒共用的时区，例如 Asia/Shanghai、Asia/Tokyo 或 UTC"
       }
     }
   },
@@ -291,6 +291,62 @@
         "type": "int",
         "default": 120,
         "hint": "缓存期内重复发 /codex 直接复用结果；发 /codex 刷新 可强制重查"
+      },
+      "codex_reset_monitor": {
+        "description": "重置公告监控",
+        "type": "bool",
+        "default": false,
+        "hint": "独立轮询公开公告，需开启 Codex 模块"
+      },
+      "codex_reset_sources": {
+        "description": "重置公告来源",
+        "type": "list",
+        "default": [
+          "codex-resets.com"
+        ],
+        "hint": "每行一个来源，目前支持 codex-resets.com，留空停止采集"
+      },
+      "codex_reset_interval_minutes": {
+        "description": "公告轮询间隔（分钟）",
+        "type": "int",
+        "default": 10,
+        "hint": "最低 1 分钟"
+      },
+      "codex_5h_chart": {
+        "description": "显示 5 小时额度图",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后在 /codex 图卡中单独绘制 5 小时额度曲线，关闭时在周图副标题显示 5 小时摘要"
+      },
+      "codex_reset_chart": {
+        "description": "重置公告标记",
+        "type": "bool",
+        "default": false,
+        "hint": "采样确认提前重置且匹配公告时，在上周期用量后标记重置，文字摘要附最近公告"
+      },
+      "codex_reset_push": {
+        "description": "主动推送重置提醒",
+        "type": "bool",
+        "default": false,
+        "hint": "需开启监控并填写接收会话，推送新公告，可选每周重置提醒"
+      },
+      "codex_weekly_reset_push": {
+        "description": "每周额度重置提醒",
+        "type": "bool",
+        "default": false,
+        "hint": "需开启监控和主动推送。按在线账号记录的每周到期时间提醒，建议开启后台采集"
+      },
+      "codex_5h_reset_push": {
+        "description": "5 小时额度重置提醒",
+        "type": "bool",
+        "default": false,
+        "hint": "需开启监控和主动推送。按在线账号记录的 5 小时到期时间提醒"
+      },
+      "codex_reset_targets": {
+        "description": "公告接收会话",
+        "type": "list",
+        "default": [],
+        "hint": "每行一个 AstrBot unified_msg_origin，留空不发送。群聊全员可见"
       },
       "codex_auto_collect": {
         "description": "后台自动采集",

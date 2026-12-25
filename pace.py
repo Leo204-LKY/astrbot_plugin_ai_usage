@@ -196,8 +196,8 @@ def is_idle(seg: list, now: float) -> bool:
     return False
 
 
-def find_prev_cycle(series: list, cycle_sec: float, now: float) -> PrevCycle | None:
-    """找出上一有效周期。跨倍率的参考允许用单点，普通周期仍需至少 12 小时采样。"""
+def find_prev_cycle(series: list, cycle_sec: float, now: float, min_span: float = 12 * 3600) -> PrevCycle | None:
+    """找出上一有效周期。跨倍率的参考允许用单点，普通周期默认需至少 12 小时采样。"""
     segs = segments(series)
     if len(segs) < 2:
         return None
@@ -214,7 +214,7 @@ def find_prev_cycle(series: list, cycle_sec: float, now: float) -> PrevCycle | N
         max_used = max(s.used_pct for s in settled_sg)
         ratio = _quota_ratio(_quota_multiplier(sg[-1]), current_multiplier)
         quota_reference = ratio is not None and not isclose(ratio, 1.0)
-        if (span < 12 * 3600 and not quota_reference) or max_used < 1.0:
+        if (span < min_span and not quota_reference) or max_used < 1.0:
             continue
         next_sample = segs[i + 1][0]
         plan_switch = _switch_before_reset(sg[-1], next_sample)
@@ -470,7 +470,21 @@ def _annotate_previous_usage(ax, text, xy, value_labels):
                 bbox=dict(boxstyle="round,pad=0.18", fc=PANEL, ec="none", alpha=0.9))
 
 
-def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: float = 24) -> bool:
+def _confirmed_reset(previous: PrevCycle, series: list, announcements: list[float]) -> bool:
+    """只匹配上周期末和下一采样之间的提前回落，允许公告与实际恢复相差一小时。"""
+    if previous.plan_switch:
+        return False
+    last = previous.samples[-1]
+    following = next((sample for sample in series if sample.ts > last.ts), None)
+    if following is None or following.ts >= previous.cycle_end or _quota_changed(last, following):
+        return False
+    if previous.end_used - following.used_pct <= DROP_PCT:
+        return False
+    return any(last.ts - 3600 <= stamp <= following.ts + 3600 for stamp in announcements)
+
+
+def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: float = 24,
+               reset_announcements: list[float] | None = None) -> bool:
     """在一个 Axes 上画「理论 vs 实际」预测曲线。series 为空时只画空的坐标轴。"""
     import matplotlib.dates as mdates
     from matplotlib.text import OffsetFrom
@@ -536,7 +550,9 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
     # 3. 上周期虚线参考曲线（Scheme A：按相对偏移对齐到当前 X 轴，不填红/绿色）
     y_max = 100.0
     ghost_label = None
-    prev_cycle = find_prev_cycle(full_sw, spec.cycle_sec, now) if (spec.show_ghost and full_sw) else None
+    # 5 小时面板无法满足默认的 12 小时历史要求。
+    min_span = 2 * 3600 if spec.cycle_sec == 5 * 3600 and reset_announcements is not None else 12 * 3600
+    prev_cycle = find_prev_cycle(full_sw, spec.cycle_sec, now, min_span) if spec.show_ghost and full_sw else None
     if prev_cycle is not None:
         source, target = _quota_multiplier(prev_cycle.samples[-1]), _quota_multiplier(cur)
         ratio = _quota_ratio(source, target) or 1.0
@@ -562,6 +578,8 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
             ghost_label = f"{reference} {prev_cycle.end_used:.0f}%"
             if estimated:
                 ghost_label = f"{reference} ≈{prev_cycle.end_used * ratio:.1f}%（当时 {prev_cycle.end_used:.0f}%）"
+            if reset_announcements and _confirmed_reset(prev_cycle, full_sw, reset_announcements):
+                ghost_label += " · 重置"
 
     # 4. 主曲线与理论线
     value_labels = []

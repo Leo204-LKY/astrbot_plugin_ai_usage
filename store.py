@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from .agy_collectors import Sample
+from .codex_reset_collectors import Reset
 from .pace import find_prev_cycle, segments
 
 
@@ -23,7 +24,60 @@ class Store:
         if "quota_multiplier" not in columns:
             self.db.execute("ALTER TABLE samples ADD COLUMN quota_multiplier REAL")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_ts ON samples(provider, window, ts)")
-        self.db.commit()
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS codex_events(
+                id TEXT PRIMARY KEY, announced REAL, kind TEXT, url TEXT, source TEXT,
+                effective REAL, window TEXT, plan TEXT);
+            CREATE TABLE IF NOT EXISTS codex_delivery(
+                event_id TEXT, target TEXT, sent REAL, PRIMARY KEY(event_id, target));
+            CREATE TABLE IF NOT EXISTS codex_watch(
+                name TEXT PRIMARY KEY, started REAL);
+        """)
+
+    def configure_watch(self, names: set[str], now: float):
+        with self.db:
+            for (name,) in self.db.execute("SELECT name FROM codex_watch").fetchall():
+                if name not in names:
+                    self.db.execute("DELETE FROM codex_watch WHERE name=?", (name,))
+                    self.db.execute("DELETE FROM codex_delivery WHERE target=? AND sent IS NULL", (name,))
+            self.db.executemany("INSERT OR IGNORE INTO codex_watch VALUES (?,?)",
+                                [(name, now) for name in names])
+
+    def record_events(self, events: list[Reset], targets: set[str], now: float):
+        starts = dict(self.db.execute("SELECT name, started FROM codex_watch"))
+        with self.db:
+            for event in events:
+                if not now - 30 * 86400 <= event.announced <= now:
+                    continue
+                inserted = self.db.execute(
+                    "INSERT OR IGNORE INTO codex_events VALUES (?,?,?,?,?,?,?,?)",
+                    (event.key, event.announced, event.kind, event.url, event.source,
+                     event.effective, event.window, event.plan),
+                )
+                if inserted.rowcount and event.announced > starts["source:" + event.source]:
+                    self.db.executemany(
+                        "INSERT OR IGNORE INTO codex_delivery VALUES (?,?,NULL)",
+                        [(event.key, target) for target in targets if event.announced > starts[target]],
+                    )
+            self.db.execute("DELETE FROM codex_events WHERE announced < ?", (now - 30 * 86400,))
+            self.db.execute("DELETE FROM codex_delivery WHERE event_id NOT IN (SELECT id FROM codex_events)")
+
+    def reset_events(self, since: float) -> list[Reset]:
+        return [Reset(*row) for row in self.db.execute(
+            "SELECT * FROM codex_events WHERE source NOT IN ('weekly','5h') AND announced >= ? ORDER BY announced DESC", (since,)
+        )]
+
+    def pending_resets(self):
+        rows = self.db.execute(
+            "SELECT d.target, e.* FROM codex_delivery d JOIN codex_events e ON e.id=d.event_id "
+            "JOIN codex_watch w ON w.name='source:' || e.source WHERE d.sent IS NULL ORDER BY e.announced"
+        )
+        return [(target, Reset(*row)) for target, *row in rows]
+
+    def mark_sent(self, key: str, target: str):
+        with self.db:
+            self.db.execute("UPDATE codex_delivery SET sent=? WHERE event_id=? AND target=?",
+                            (time.time(), key, target))
 
     def add(self, samples: list[Sample]):
         self.db.executemany(
@@ -48,6 +102,20 @@ class Store:
         for ts, p, w, l, u, r, ws, multiplier in rows:
             out.setdefault((p, w), []).append(Sample(p, w, l, u, r, ws, ts, multiplier))
         return out
+
+    def queue_due_resets(self, windows: set[str], targets: set[str], now: float):
+        events = []
+        for window in windows:
+            rows = self.db.execute(
+                "SELECT window, resets_at, MAX(ts) FROM samples WHERE provider='codex' "
+                "AND window LIKE ? AND window != ? GROUP BY window",
+                ("%:" + window, "local-session:" + window),
+            )
+            for key, deadline, observed in rows:
+                if deadline and observed < deadline <= now:
+                    events.append(Reset(f"{window}:{key}:{int(deadline)}", deadline, window, "", window, window=window))
+        if events:
+            self.record_events(events, targets, now)
 
     def last_ts(self, provider: str, window: str | None = None) -> float:
         sql, args = "SELECT MAX(ts) FROM samples WHERE provider=?", (provider,)

@@ -14,12 +14,13 @@ from pathlib import Path
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, register
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from . import agy_collectors, agy_report, claude_collectors, claude_report, codex_report, qwen_collectors, qwen_report
 from .codex_collectors import CACHE_SECONDS, CodexCollector, CodexSnapshot
+from .codex_reset_collectors import SOURCES
 from .gate import check_permission, norm_qq
 from .quota import QuotaMultipliers
 from .store import Store
@@ -83,6 +84,26 @@ class UsagePlugin(Star):
         self._codex_task: asyncio.Task | None = None
         if bool(self._cfg("codex", "codex_enable", False)) and bool(self._cfg("codex", "codex_auto_collect", True)):
             self._codex_task = asyncio.create_task(self._codex_loop())
+
+        self._reset_task = None
+        self._reset_send_lock = asyncio.Lock()
+        self._reset_targets = set()
+        sources = set()
+        if self._cfg("codex", "codex_enable", False) and self._cfg("codex", "codex_reset_monitor", False):
+            sources = set(self._cfg("codex", "codex_reset_sources", list(SOURCES)) or []) & SOURCES.keys()
+            if self._cfg("codex", "codex_reset_push", False):
+                self._reset_targets = {target.strip() for target in self._cfg("codex", "codex_reset_targets", []) or []
+                                       if isinstance(target, str) and target.count(":") >= 2}
+        self._reset_windows = set()
+        if self._reset_targets:
+            if self._cfg("codex", "codex_weekly_reset_push", False):
+                self._reset_windows.add("weekly")
+            if self._cfg("codex", "codex_5h_reset_push", False):
+                self._reset_windows.add("5h")
+        watches = {"source:" + name for name in sources | self._reset_windows}
+        self.store.configure_watch(watches | self._reset_targets, time.time())
+        if sources or self._reset_windows:
+            self._reset_task = asyncio.create_task(self._reset_loop(sources))
 
         # 千问部分：后台定时采集（CLI 没有历史序列，曲线只能靠插件自己攒采样）
         self._qwen_task: asyncio.Task | None = None
@@ -507,10 +528,51 @@ class UsagePlugin(Star):
             snapshot = await self._codex.collect(force=force)
             samples = [sample for sample in snapshot.to_samples()
                        if sample.ts > self.store.last_ts(sample.provider, sample.window)]
+            if self._reset_windows:
+                self.store.queue_due_resets(self._reset_windows, self._reset_targets, time.time())
             if samples:
                 self.store.add(samples)
             self.store.prune(self._codex_days(), providers=("codex",))
-            return snapshot
+
+        return snapshot
+
+    async def _reset_loop(self, sources: set[str]):
+        interval = max(1, int(self._cfg("codex", "codex_reset_interval_minutes", 10) or 10))
+        next_poll = 0.0
+        while True:
+            poll = time.monotonic() >= next_poll
+            if poll:
+                next_poll = time.monotonic() + interval * 60
+            for name in sorted(sources) if poll else ():
+                try:
+                    events = await SOURCES[name]()
+                    self.store.record_events(events, self._reset_targets, time.time())
+                except Exception as exc:
+                    logger.warning(f"[codex] 重置公告采集失败 {name}: {type(exc).__name__}")
+            try:
+                self.store.queue_due_resets(self._reset_windows, self._reset_targets, time.time())
+                await self._push_resets()
+            except Exception as exc:
+                logger.warning(f"[codex] 读取待推送公告失败: {type(exc).__name__}")
+            await asyncio.sleep(10 if self._reset_windows else interval * 60)
+
+    async def _push_resets(self):
+        async with self._reset_send_lock:
+            await self._deliver_resets()
+
+    async def _deliver_resets(self):
+        tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
+        for target, event in self.store.pending_resets():
+            if target not in self._reset_targets:
+                continue
+            try:
+                text = event.notification(tz)
+                sent = await asyncio.wait_for(self.context.send_message(target, MessageChain().message(text)), 30)
+                if sent is False:
+                    raise RuntimeError("Delivery failed")
+                self.store.mark_sent(event.key, target)
+            except Exception as exc:
+                logger.warning(f"[codex] 重置公告发送失败，将重试: {type(exc).__name__}")
 
     async def _codex_loop(self):
         await asyncio.sleep(15)
@@ -549,17 +611,21 @@ class UsagePlugin(Star):
             tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
             lookback = float(self._cfg("codex", "codex_rate_lookback_hours", 24) or 24)
             series = self.store.since(0, providers=("codex",))
-            text = codex_report.summary_text(snapshot, series, now, tz, lookback, compact=False)
+            resets = None
+            if self._cfg("codex", "codex_reset_chart", False):
+                resets = self.store.reset_events(now - 7 * 86400)
+            text = codex_report.summary_text(snapshot, series, now, tz, lookback, resets=resets)
             if bool(self._cfg("general", "enable_image_card", True)):
                 async with self._codex_card_lock:
                     try:
                         path = await asyncio.to_thread(
                             codex_report.render_chart, snapshot, series, now, tz,
-                            self.data_dir / "codex_card.png", lookback,
+                            self.data_dir / "codex_card.png", lookback, resets,
+                            show_5h=bool(self._cfg("codex", "codex_5h_chart", False)),
                         )
                         if path:
                             compact_text = codex_report.summary_text(
-                                snapshot, series, now, tz, lookback, compact=True
+                                snapshot, series, now, tz, lookback, compact=True, resets=resets
                             )
                             await event.send(event.chain_result([Comp.Plain(compact_text), Comp.Image.fromFileSystem(path)]))
                             return
@@ -577,7 +643,7 @@ class UsagePlugin(Star):
             event.stop_event()
 
     async def terminate(self):
-        for task in (self._agy_task, self._claude_task, self._qwen_task, self._codex_task):
+        for task in (self._agy_task, self._claude_task, self._qwen_task, self._codex_task, self._reset_task):
             if not task:
                 continue
             task.cancel()

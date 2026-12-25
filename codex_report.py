@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .agy_collectors import Sample
 from .codex_collectors import WINDOWS, CodexAccount, CodexSnapshot
+from .codex_reset_collectors import Reset
 from .pace import BG, CJK_FONTS, PanelSpec, analyze, draw_panel, fmt_dur
 
 Series = dict[tuple[str, str], list[Sample]]
@@ -36,8 +37,25 @@ def _reset(reset_at: float | None, now: float) -> str:
     return fmt_dur(reset_at - now) if reset_at > now else '已到点'
 
 
+def _visible(events, series, window, plan, now):
+    if not series:
+        return []
+    cycle = WINDOWS[window][1]
+    status = analyze(series, now)
+    end = status.cur.resets_at if not status.idle and status.cur.resets_at else now
+    return [event for event in events if event.window in ("", window)
+            and (not event.plan or event.plan.lower() == plan.lower())
+            and end - cycle <= event.announced <= min(now, end)]
+
+
 def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookback_h: float = 24,
-                 compact: bool = False) -> str:
+                 compact: bool = False, resets: list[Reset] | None = None) -> str:
+    notes = []
+    if resets:
+        visible = [event for account in snapshot.accounts for window in WINDOWS
+                   for event in _visible(resets, _series(account, window, stored), window, account.plan, now)]
+        if visible:
+            notes.append(max(visible, key=lambda event: event.announced).describe(tz))
     if compact:
         lines = [f'📊 Codex · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}']
         for index, account in enumerate(snapshot.accounts, 1):
@@ -53,7 +71,7 @@ def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookba
             seconds = raw.get('seconds')
             period = f' · {fmt_dur(seconds)}' if seconds else ''
             lines.append(f'生图 {name}{period}：剩 {_remaining(raw)} | 重置 {_reset(raw.get("reset_at"), now)}')
-        return '\n'.join(lines)
+        return '\n'.join(lines + notes)
 
     lines = [f'📊 Codex 额度 · {datetime.fromtimestamp(now, tz):%m-%d %H:%M}']
     for index, account in enumerate(snapshot.accounts, 1):
@@ -92,7 +110,7 @@ def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookba
         period = f' · {fmt_dur(seconds)}' if seconds else ''
         lines.append(f'生图窗口（最近快照）：{name}{period} | 剩余 {_remaining(raw)}'
                      f' | 重置 {_reset(raw.get("reset_at"), now)}')
-    return '\n'.join(lines)
+    return '\n'.join(lines + notes)
 
 
 def _subtitle_line(label: str, status, now: float, tail: str = '') -> str:
@@ -108,7 +126,8 @@ def _subtitle_line(label: str, status, now: float, tail: str = '') -> str:
 
 
 def render_chart(snapshot: CodexSnapshot, stored: Series, now: float, tz, out_path: str | Path,
-                 lookback_h: float = 24) -> str | None:
+                 lookback_h: float = 24, resets: list[Reset] | None = None,
+                 show_5h: bool = False) -> str | None:
     candidates = [(_series(account, 'weekly', stored), _series(account, '5h', stored), index, account.plan)
                   for index, account in enumerate(snapshot.accounts, 1)]
     if not candidates:
@@ -116,31 +135,43 @@ def render_chart(snapshot: CodexSnapshot, stored: Series, now: float, tz, out_pa
     weekly_series, h5_series, index, plan = max(
         candidates, key=lambda row: (bool(row[0]), bool(row[1]))
     )
-    if not weekly_series:
+    if not weekly_series and (not show_5h or not h5_series):
         return None
 
     import matplotlib as mpl
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
-    _, cycle = WINDOWS['weekly']
-    weekly_status = analyze(weekly_series, now, lookback_h)
-    h5_status = analyze(h5_series, now, lookback_h) if h5_series else None
     account_label = f'账号 {index} · ' if len(snapshot.accounts) > 1 else ''
-    subtitle = [_subtitle_line('每周', weekly_status, now, tail=f'{account_label}套餐 {plan}')]
-    if h5_status:
-        subtitle.append(_subtitle_line('5小时', h5_status, now))
+    panels = []
+    if weekly_series:
+        panels.append(("weekly", weekly_series, 7200))
+    if h5_series and show_5h:
+        panels.append(("5h", h5_series, 600))
 
-    axes_h, head, foot = 3.0, 1.25, 0.52  # 单面板（每周额度），与 /agy 排版一致
-    height = axes_h + head + foot
+    axes_h, head, foot = 3.0, 1.25, 0.52
+    height = (axes_h + head + foot) * len(panels)
     with mpl.rc_context({'font.sans-serif': CJK_FONTS, 'axes.unicode_minus': False}):
         fig = Figure(figsize=(7.2, height), facecolor=BG)
         FigureCanvasAgg(fig)
-        ax = fig.subplots(1, 1)
-        spec = PanelSpec(title='Codex · 每周额度', subtitle=subtitle, color='#6366F1',
-                         cycle_sec=cycle, bin_sec=7200,
-                         span_days=cycle / 86400, icon_paths=('openai.png',))
-        draw_panel(ax, weekly_series, spec, now, tz, lookback_h)
-        fig.subplots_adjust(left=0.095, right=0.905, top=1 - head / height, bottom=foot / height)
+        axes = fig.subplots(len(panels), 1, squeeze=False)
+        for (ax,), (window, series, bins) in zip(axes, panels):
+            label, cycle = WINDOWS[window]
+            status = analyze(series, now, lookback_h)
+            subtitle = [_subtitle_line(label, status, now, tail=f'{account_label}套餐 {plan}')]
+            if not show_5h and h5_series:
+                subtitle.append(_subtitle_line('5小时', analyze(h5_series, now, lookback_h), now))
+            announcements = [event.announced for event in resets or []
+                             if event.announced <= now and event.window in ("", window)
+                             and (not event.plan or event.plan.lower() == plan.lower())]
+            spec = PanelSpec(title=f'Codex · {label}额度', subtitle=subtitle, color='#6366F1',
+                             cycle_sec=cycle, bin_sec=bins, span_days=cycle / 86400,
+                             icon_paths=('openai.png',))
+            if window == "5h" and (status.idle or not status.cur.resets_at):
+                spec.right = now
+            draw_panel(ax, series, spec, now, tz, lookback_h,
+                       reset_announcements=announcements)
+        fig.subplots_adjust(left=0.095, right=0.905, top=1 - head / height, bottom=foot / height,
+                            hspace=(head + foot) / axes_h)
         fig.savefig(out_path, dpi=150, facecolor=BG)
     return str(out_path)
