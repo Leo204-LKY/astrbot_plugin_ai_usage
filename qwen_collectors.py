@@ -26,7 +26,7 @@ from .agy_collectors import Sample
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # 万一 CLI 把凭据打到 stderr，先把这类片段抹掉再往日志/回复里放
-SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_\-]{4,}|Bearer\s+\S+|[A-Za-z0-9_\-]{32,})", re.I)
+SECRET_RE = re.compile(r"(eyJ[\w-]*\.[\w-]+\.[\w-]+|sk-[A-Za-z0-9_\-]{4,}|Bearer\s+\S+|[A-Za-z0-9_\-]{32,})", re.I)
 
 _NOWINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
@@ -102,10 +102,8 @@ async def run(cmd: str, args: list[str], timeout: float = 60, node_dir: str = ""
             env=env,
             creationflags=_NOWINDOW,  # 防止 Windows 弹黑窗
         )
-    except (FileNotFoundError, NotADirectoryError) as e:
-        raise CliMissing(f"启动 qianwen 失败：{e}") from e
     except OSError as e:
-        raise CliMissing(f"启动 qianwen 失败：{e}") from e
+        raise CliMissing("启动 qianwen 失败，请检查命令路径和执行权限") from e
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
@@ -169,17 +167,15 @@ def _unwrap(obj):
     return obj
 
 
-def _friendly_error(code: int, stderr: str, stdout: str) -> str:
+def _friendly_error(code: int) -> str:
     """把退出码翻成人话（退出码语义见 qianwen-usage skill）。"""
-    hint = {
+    return {
         1: "命令执行失败",
         2: "未登录，需要先在服务器上执行 qianwen auth login",
         3: "网络异常，连不上 QianWen 服务",
         4: "配置/参数错误",
         130: "被中断",
     }.get(code, f"退出码 {code}")
-    detail = scrub(stderr) or scrub(stdout)
-    return f"{hint}：{detail}" if detail else hint
 
 
 async def fetch_json(cmd: str, args: list[str], timeout: float = 60, node_dir: str = "") -> dict:
@@ -187,14 +183,14 @@ async def fetch_json(cmd: str, args: list[str], timeout: float = 60, node_dir: s
 
     与 skill 的约定一致：非零退出码也先尝试解析 stdout 上的 JSON，可能有部分结果。
     """
-    code, out, err = await run(cmd, args, timeout, node_dir=node_dir)
+    code, out, _ = await run(cmd, args, timeout, node_dir=node_dir)
     obj = _extract_json(out)
     payload = _unwrap(obj)
     if payload:
         return payload
     if code != 0:
-        raise CliError(_friendly_error(code, err, out))
-    raise CliError(f"qianwen 输出无法解析为 JSON：{scrub(out) or '（空）'}")
+        raise CliError(_friendly_error(code))
+    raise CliError("qianwen 输出无法解析为 JSON")
 
 
 # ---------------------------------------------------------------- 数值/字段归一
@@ -294,6 +290,7 @@ def normalize_tokenplan(obj: dict) -> dict:
             if isinstance(e.get("confirmedAutoRenew"), dict)
             else None
         )
+        days = _int(period.get("remainingDays"))
         auto_enabled = None
         if auto and auto.get("enabled") is not None:
             auto_enabled = bool(auto.get("enabled"))
@@ -338,8 +335,7 @@ def normalize_tokenplan(obj: dict) -> dict:
             "period": {
                 "start": period.get("start") or "",
                 "end": period.get("end") or e.get("endAt") or "",
-                "remaining_days": _int(period.get("remainingDays"))
-                or _int(e.get("remainingDays")),
+                "remaining_days": days if days is not None else _int(e.get("remainingDays")),
             },
             "auto_renew": auto_enabled,
             "used_pct": _num(mc.get("usedPct")),
@@ -411,7 +407,7 @@ def normalize_planlist(obj: dict) -> dict:
         if not isinstance(p, dict) or p.get("tier") != tier:
             continue
         for w in p.get("quotaWindows") or []:
-            if isinstance(w, dict) and w.get("totalCredits"):
+            if isinstance(w, dict) and w.get("totalCredits") is not None:
                 total_credits = _num(w.get("totalCredits"))
                 break
         break
@@ -533,10 +529,10 @@ def _diag_notes(*payloads) -> list[str]:
         for d in (p or {}).get("diagnostics") or []:
             if not isinstance(d, dict):
                 continue
-            api = d.get("api") or "?"
-            code = d.get("errorCode") or ""
-            msg = scrub(d.get("errorMessage") or "", 120)
-            notes.append(f"{api} 部分失败 {code} {msg}".strip())
+            # CLI 诊断内容可能包含请求地址、凭据或本机路径。
+            code = str(d.get("errorCode") or "")
+            suffix = f"（{code}）" if re.fullmatch(r"[0-9]{3,5}", code) else ""
+            notes.append("部分接口查询失败" + suffix)
     return notes
 
 
@@ -573,20 +569,21 @@ async def collect(
     missing_cli = False
     for name, res in zip(names, raw):
         if isinstance(res, Exception):
+            reason = str(res) if isinstance(res, (CliMissing, CliError)) else "查询失败"
             if isinstance(res, CliMissing):
                 missing_cli = True
             # planlist/pricing 拿不到只影响「预估 token」，不算主数据失败，单独提示
             if name in ("planlist", "pricing"):
-                errors.append(f"估算用{_label(name)}拿不到：{res}")
+                errors.append(f"估算用{_label(name)}拿不到：{reason}")
             else:
-                errors.append(f"{_label(name)}：{res}")
+                errors.append(f"{_label(name)}：{reason}")
             continue
         sections[name] = res
 
     result = {
         "cli": cli,
         "fetched_at": time.time(),
-        "ok": bool(sections),
+        "ok": False,
         "missing_cli": missing_cli,
         "errors": errors,
         "plan": None,
@@ -618,6 +615,8 @@ async def collect(
         used_pct = planlist.get("used_pct")
         if used_pct is None:
             used_pct = indiv.get("used_pct")
+        if used_pct is None and remaining_pct is not None:
+            used_pct = 100 - remaining_pct
         remaining = None
         if total is not None and remaining_pct is not None:
             remaining = total * remaining_pct / 100.0
@@ -645,7 +644,7 @@ async def collect(
                 else "只有百分比，缺档位总额",
             }
         )
-    elif legacy.get("total") or legacy.get("remaining"):
+    elif legacy.get("total") is not None or legacy.get("remaining") is not None:
         plan.update(
             {
                 "edition": "team",
@@ -684,6 +683,8 @@ async def collect(
             plan["plan_name"] = stp["plan_name"]
         if stp.get("status") and not plan.get("status"):
             plan["status"] = stp["status"]
+        if plan.get("used_pct") is None and stp.get("used_pct") is not None:
+            plan["used_pct"] = stp["used_pct"]
         # summary 的 addon / 绝对额度只在个人版算不出来时兜底
         if plan.get("total") is None and stp.get("total") is not None:
             plan["total"] = stp["total"]
@@ -703,6 +704,8 @@ async def collect(
         if plan.get("used_pct") is None:
             plan["used_pct"] = _used_pct(plan.get("total"), plan.get("remaining"))
         result["plan"] = plan
+        # 部分结果可展示，但仅有价格、档位或套餐名时不覆盖有效缓存。
+        result["ok"] = any(plan.get(k) is not None for k in ("remaining", "used_pct"))
 
     result["notes"] = _diag_notes(sections.get("summary"), sections.get("tokenplan"))
     return result

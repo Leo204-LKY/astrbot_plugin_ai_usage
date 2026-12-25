@@ -32,10 +32,10 @@
     "collapsed": false,
     "items": {
       "admin_ids": {
-        "description": "管理员 QQ 号",
+        "description": "管理员用户 ID",
         "type": "list",
         "default": [],
-        "hint": "每行填一个 QQ 号，对 /agy、/claude、/qwen、/codex 的私聊和群聊均生效；留空则仅白名单文件内用户可用（inherit 模式下仍放行 AstrBot 管理员）"
+        "hint": "每行填一个 平台名:用户ID（如 telegram:123456789），旧版纯数字 QQ 号仅匹配 aiocqhttp，对 /agy、/claude、/qwen、/codex 的私聊和群聊均生效；留空则仅白名单文件内用户可用（inherit 模式下仍放行 AstrBot 管理员）"
       },
       "gate_enabled": {
         "description": "启用白名单拦截",

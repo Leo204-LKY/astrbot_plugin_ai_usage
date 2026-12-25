@@ -1,0 +1,237 @@
+"""Run with python -m unittest discover -s tests from the repository root."""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import AsyncMock, Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from astrbot_plugin_ai_usage import agy_collectors as agy, gate, pace, qwen_collectors as qw, qwen_report
+from astrbot_plugin_ai_usage.store import Store
+
+
+class CollectorTests(unittest.TestCase):
+    def test_duration(self):
+        for text, seconds in [("1天11小时", 126000), ("3小时20分钟后重置", 12000),
+                              ("3h20m", 12000), ("2 days 4 hours", 187200),
+                              ("3h 20m", 12000), ("32MB", None)]:
+            self.assertEqual(agy.parse_duration(text), seconds, text)
+        self.assertIsNone(agy.parse_time(True))
+        self.assertIsNone(agy.parse_time({"seconds": "bad"}))
+
+    def test_agy_mixed_buckets(self):
+        buckets = [{"remaining_fraction": v, "window": "weekly", "reset_time": "1天11小时"}
+                   for v in (None, True, "bad", "nan", 0.1, 0.7)]
+        buckets.extend([None, {"remaining_fraction": "1", "window": "5h"}])
+        data = {"groups": [{"name": "Gemini", "buckets": buckets}]}
+        text = json.dumps({"command": {"data": data}})
+        for raw in [text, "log\n" + text + "\n{}"]:
+            samples = agy.parse_agy_output(raw, 100)
+            self.assertEqual([(s.window, s.used_pct) for s in samples],
+                             [("gemini:weekly", 90), ("gemini:5h", 0)])
+            self.assertEqual(samples[0].resets_at, 126100)
+        self.assertEqual(agy.parse_antigravity_text("Gemini 150%")[0].used_pct, 0)
+        self.assertEqual(agy.parse_agy_output('{"model":"Gemini","remainingFraction":0.5}')[0].used_pct, 50)
+
+    def test_low_usage_and_rolling_idle(self):
+        def sample(ts, reset, used=0.2, multiplier=None):
+            return agy.Sample("codex", "weekly", "", used, reset, agy.WEEK, ts, multiplier)
+        week = agy.WEEK
+        self.assertFalse(pace.same_window(sample(500, week), sample(week+500, 2*week)))
+        self.assertTrue(pace.same_window(sample(500, week), sample(800, week)))
+        self.assertTrue(pace.same_window(sample(500, week+500), sample(900, week+900)))
+        self.assertTrue(pace.same_window(sample(500, week, 20), sample(900, week, 18)))
+        self.assertTrue(pace.same_window(sample(500, week, 20, 1), sample(900, week, 10, 2)))
+
+    def test_retention(self):
+        db = Store(":memory:")
+        self.addCleanup(db.db.close)
+        week = agy.WEEK
+        db.add([agy.Sample("codex", "x:weekly", "", used, end, week, end-delta)
+                for end in (week, 2*week, 3*week)
+                for delta, used in [(200000, 10), (100000, 40)]])
+        db.prune(1, now=3*week-500)
+        kept = db.since(0)["codex", "x:weekly"]
+        self.assertEqual([s.resets_at for s in kept], [2*week]*2 + [3*week]*2)
+
+    def test_codex_legacy_and_partial_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            sessions.mkdir()
+            stamp = int(time.time()) - 60
+            row = {"rate_limits": {"primary": {"used_percent": 0, "resets_in_seconds": 120}},
+                   "padding": "长" * 30000}
+            path = sessions / "legacy.jsonl"
+            path.write_text(json.dumps(row, ensure_ascii=False) + '\n{"rate_limits":', encoding="utf-8")
+            os.utime(path, (stamp, stamp))
+            older = sessions / "touched.jsonl"
+            older.write_text(json.dumps(dict(row, timestamp=stamp - 500)))
+            for _ in range(2):
+                sample, = agy._fetch_codex(tmp)
+                self.assertEqual((sample.ts, sample.resets_at, sample.used_pct), (stamp, stamp+120, 0))
+
+    def test_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "users.json"
+            path.write_text(json.dumps({"admins": ["lark:ou_Abc"], "members": [
+                {"qq": 98765}, {"id": "discord:123456789012345678"}]}))
+
+            def allowed(uid, platform="aiocqhttp", private=False, source="custom", admin=False):
+                return gate.check_permission(uid, private, data_path=tmp, whitelist_file=str(path),
+                                             source=source, admin_ids="12345, 54321", platform=platform,
+                                             is_bot_admin=admin)[0]
+
+            self.assertTrue(allowed(12345, private=True))
+            self.assertFalse(allowed("abc12345"))
+            self.assertFalse(allowed("12345", "telegram"))
+            self.assertFalse(allowed("12345", ""))
+            self.assertTrue(allowed("ou_Abc", "lark", True))
+            self.assertFalse(allowed("ou_abc", "lark"))
+            self.assertTrue(allowed("123456789012345678", "discord"))
+            self.assertTrue(allowed("98765"))
+            self.assertFalse(allowed("98765", private=True))
+            self.assertFalse(allowed("other", admin=True))
+            self.assertTrue(allowed("other", source="inherit", admin=True))
+            self.assertTrue(allowed("", source="off"))
+
+
+def load_plugin(root):
+    # Only replace AstrBot's registration and event interfaces. Use real plugin code and SQLite.
+    modules = {name: ModuleType(name) for name in (
+        "astrbot", "astrbot.api", "astrbot.api.event", "astrbot.api.message_components",
+        "astrbot.api.star", "astrbot.core", "astrbot.core.utils", "astrbot.core.utils.astrbot_path")}
+    api = modules["astrbot.api"]
+    api.logger = Mock()
+    api.AstrBotConfig = dict
+    star = modules["astrbot.api.star"]
+    star.Star = type("Star", (), {"__init__": lambda self, ctx: None})
+    star.Context = object
+    star.register = lambda *args: lambda cls: cls
+    event = modules["astrbot.api.event"]
+    event.AstrMessageEvent = object
+    event.MessageChain = Mock
+    event.filter = Mock()
+    event.filter.command.return_value = lambda fn: fn
+    modules["astrbot.core.utils.astrbot_path"].get_astrbot_data_path = lambda: root
+    with patch.dict(sys.modules, modules):
+        from astrbot_plugin_ai_usage.main import UsagePlugin
+        return UsagePlugin
+
+
+class CommandTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        plugin = load_plugin(self.root)
+        self.bot = plugin(None, {"admin_ids": ["12345"], "general": {
+            "enable_image_card": False, "require_command_prefix": False},
+            "codex_home": tmp.name, "codex_auth_dir": str(self.root / "empty")})
+        self.addCleanup(self.bot.store.db.close)
+        self.bot.config.update(agy_enable=True, enable_claude=True, codex_enable=True,
+                               qwen={"qwen_enable": True, "estimate_cache_hit": 0})
+        self.event = Mock(message_str="/qwen", send=AsyncMock())
+        self.event.get_sender_id.return_value = "12345"
+        self.event.get_platform_name.return_value = "aiocqhttp"
+        self.event.is_admin.return_value = False
+        self.event.plain_result.side_effect = lambda text: text
+
+    async def test_qwen_cache_and_refresh(self):
+        async def fetch(cmd, args, *rest, **kwargs):
+            if "status" in args:
+                return {"individual": {"status": "active", "period": {"remainingDays": 0},
+                                       "remainingDays": 10, "monthlyCredits": {"usedPct": 0}}}
+            return {}
+        with patch.object(qw, "resolve_cli", return_value="cli"), patch.object(qw, "fetch_json") as get:
+            get.side_effect = [RuntimeError("/secret/path")]*3 + [{"model": "only-price"}]
+            await self.bot.qwen(self.event)
+            self.assertIsNone(self.bot._cache)
+            self.assertNotIn("/secret", self.event.send.call_args.args[0])
+            get.side_effect = fetch
+            await self.bot.qwen(self.event)
+            await self.bot.qwen(self.event)
+            self.assertEqual(get.await_count, 8)
+            self.event.message_str = "/qwen 刷新"
+            await self.bot.qwen(self.event)
+            self.assertEqual(get.await_count, 12)
+            plan = self.bot._cache[1]["plan"]
+            self.assertEqual(plan["period"]["remaining_days"], 0)
+            self.assertEqual(plan["used_pct"], 0)
+            self.assertEqual(qwen_report._settings(self.bot._qwen_settings())["cache_hit"], 0)
+
+    async def test_no_raw_errors(self):
+        secret = "/secret/path eyJabc.def.ghi"
+        with patch.object(qw, "run", return_value=(2, secret, secret)):
+            result = await qw.collect("cli")
+            text = qwen_report.render(result)
+            self.assertIn("未登录", text)
+            self.assertNotIn("/secret", text)
+        self.assertNotIn("/secret", qwen_report.render({"missing_cli": True, "configured": secret}))
+        self.assertNotIn("eyJ", qw.scrub(secret))
+        for command in ("agy", "claude"):
+            setattr(self.bot, "_collect_" + command, AsyncMock(side_effect=RuntimeError(secret)))
+            await getattr(self.bot, command)(self.event)
+            text = self.event.send.call_args.args[0]
+            self.assertIn("采集失败", text)
+            self.assertNotIn("/secret", text)
+
+    async def test_denied(self):
+        self.event.get_platform_name.return_value = "telegram"
+        for command in ("qwen", "agy", "claude", "codex"):
+            await getattr(self.bot, command)(self.event)
+        self.event.send.assert_not_awaited()
+        self.assertEqual(self.event.stop_event.call_count, 4)
+
+    async def test_codex_offline(self):
+        observed = int(time.time()) - 300
+        row = {"timestamp": datetime.fromtimestamp(observed, timezone.utc).isoformat(),
+               "payload": {"rate_limits": {"primary": {"used_percent": 5, "resets_in_seconds": 600},
+                                           "secondary": {"used_percent": 50, "resets_in_seconds": 10}}}}
+        sessions = self.root / "sessions"
+        sessions.mkdir()
+        (sessions / "test.jsonl").write_text(json.dumps(row) + "\n")
+        self.event.message_str = "/codex 刷新"
+        await self.bot.codex(self.event)
+        await self.bot.codex(self.event)
+        self.assertIn("本地会话", self.event.send.call_args.args[0])
+        db = self.bot.store
+        samples = db.since(0)
+        one, = samples["codex", "local-session:5h"]
+        self.assertEqual((one.ts, one.resets_at), (observed, observed+600))
+        expired, = samples["codex", "local-session:weekly"]
+        self.assertIsNone(expired.resets_at)
+        db.configure_watch({"source:5h", "test"}, observed)
+        db.queue_due_resets({"5h"}, {"test"}, observed+700)
+        self.assertEqual(db.pending_resets(), [])
+
+        db.add([agy.Sample("codex", "online:5h", "", 20, observed+600, agy.H5, observed)])
+        db.queue_due_resets({"5h"}, {"test"}, observed+700)
+        self.bot.context = Mock(send_message=AsyncMock(return_value=True))
+        self.bot._reset_targets = {"test"}
+        await self.bot._push_resets()
+        await self.bot._push_resets()
+        self.bot.context.send_message.assert_awaited_once()
+        self.assertEqual(db.pending_resets(), [])
+
+    async def test_old_summary_only(self):
+        with patch.object(qw, "fetch_json", side_effect=[
+            {"token_plan": {"totalCredits": 100, "remainingCredits": 0}},
+            RuntimeError(), RuntimeError(), RuntimeError(),
+        ]):
+            result = await qw.collect("cli")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["plan"]["used_pct"], 100)
+
+    async def test_grouped_access_and_disabled_gate(self):
+        self.event.get_platform_name.return_value = "telegram"
+        self.bot.config["access"] = {"admin_ids": ["telegram:12345"], "whitelist_source": "own"}
+        self.assertEqual(self.bot._check_access(self.event), (True, "admin"))
+        self.event.get_platform_name.return_value = "aiocqhttp"
+        self.assertFalse(self.bot._check_access(self.event)[0])
+        self.bot.config["access"]["gate_enabled"] = False
+        self.assertEqual(self.bot._check_access(self.event), (True, "gate_disabled"))

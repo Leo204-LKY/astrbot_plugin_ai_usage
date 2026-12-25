@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import shlex
@@ -38,7 +39,23 @@ class Sample:
 
 # ---------------------------------------------------------------- 工具函数
 
-_DUR_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(d|day|days|天|h|hr|hrs|hour|hours|小时|m|min|mins|minute|minutes|分钟?)\b", re.I)
+class PublicError(RuntimeError):
+    """仅包含可向用户展示的固定提示和运行状态。"""
+
+
+_DUR_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(days?|hrs?|hours?|mins?|minutes?|[dhm]|天|小时|分钟?)(?![a-z])", re.I
+)
+
+
+def _number(v) -> float | None:
+    if isinstance(v, bool):
+        return None
+    try:
+        value = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def parse_duration(text: str) -> float | None:
@@ -49,26 +66,27 @@ def parse_duration(text: str) -> float | None:
         mul = 86400 if u[0] in "d天" else 3600 if (u[0] == "h" or u == "小时") else 60
         total += float(num) * mul
         hit = True
-    return total if hit else None
+    return total if hit and math.isfinite(total) else None
 
 
 def parse_time(v, now: float | None = None) -> float | None:
     """数字(秒/毫秒)、ISO 字符串或 'resets in 3h' 这类相对描述 -> epoch 秒。"""
-    now = now or time.time()
+    now = time.time() if now is None else now
     if v is None or v == "":
         return None
     if isinstance(v, (int, float)):
-        return v / 1000 if v > 1e12 else float(v)
+        value = _number(v)
+        return value / 1000 if value is not None and value > 1e12 else value
     if isinstance(v, dict):  # protobuf Timestamp: {"seconds": ..., "nanos": ...}
         if "seconds" in v:
-            return float(v["seconds"])
+            return _number(v["seconds"])
         return None
     s = str(v).strip()
     if re.fullmatch(r"\d+(\.\d+)?", s):
         return parse_time(float(s), now)
     try:
         return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         pass
     d = parse_duration(s)
     return now + d if d is not None else None
@@ -88,7 +106,7 @@ def _window_kind(text: str, resets_at: float | None, now: float) -> tuple[str, i
     t = (text or "").lower()
     if re.search(r"week|weekly|7d|7-day|seven|每周|周", t):
         return "weekly", WEEK
-    if re.search(r"5h|5-hour|five|session|hour|小时", t):
+    if re.search(r"5h|5-hour|five|session", t):
         return "5h", H5
     if resets_at and resets_at - now > H5 + 600:
         return "weekly", WEEK
@@ -113,16 +131,15 @@ def parse_antigravity(obj, now: float | None = None) -> list[Sample]:
     """在任意 JSON 中查找 remainingFraction，兼容
     RetrieveUserQuotaSummary（groups[].buckets[].remaining.remainingFraction）和
     GetUserStatus（clientModelConfigs[].quotaInfo.remainingFraction）两种结构。"""
-    now = now or time.time()
+    now = time.time() if now is None else now
     leaves: list[tuple[float, list[dict]]] = []
 
     def walk(node, chain):
         if isinstance(node, dict):
             if "remainingFraction" in node:
-                try:
-                    leaves.append((float(node["remainingFraction"]), chain + [node]))
-                except (TypeError, ValueError):
-                    pass
+                frac = _number(node["remainingFraction"])
+                if frac is not None:
+                    leaves.append((frac, chain + [node]))
             for v in node.values():
                 walk(v, chain + [node])
         elif isinstance(node, list):
@@ -175,7 +192,7 @@ _TEXT_LINE = re.compile(r"(?P<label>[A-Za-z][\w .+/()\-]*?)\s*[:：|│]?\s*(?P<
 
 def parse_antigravity_text(text: str, now: float | None = None) -> list[Sample]:
     """兜底：解析 '/usage' 面板的纯文本。默认百分比为剩余额度，行内含 used/已用 时视为已用。"""
-    now = now or time.time()
+    now = time.time() if now is None else now
     out: dict[str, Sample] = {}
     group = ""
     for raw in (text or "").splitlines():
@@ -188,14 +205,14 @@ def parse_antigravity_text(text: str, now: float | None = None) -> list[Sample]:
                 group = line
             continue
         label = m.group("label").strip()
-        pct = float(m.group("pct"))
+        pct = min(100.0, float(m.group("pct")))
         used = pct if re.search(r"used|已用", line, re.I) else 100 - pct
         rm = re.search(r"reset\w*\s*(?:in)?\s*(.+)$", line, re.I)
         resets_at = parse_time(rm.group(1), now) if rm else None
         gkey, gname = _group_key(label if _group_key(label)[0] in ("gemini", "claude-gpt") else group)
         wkind, wsec = _window_kind(line, resets_at, now)
         key = f"{gkey}:{wkind}"
-        if key not in out:
+        if key not in out or used > out[key].used_pct:
             out[key] = Sample("antigravity", key, f"{gname} · {WIN_NAMES[wkind]}", used, resets_at, wsec, now)
     return list(out.values())
 
@@ -235,58 +252,65 @@ async def run_agy(cmd: str, timeout: float = 90, cwd: str | None = None) -> str:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
         proc.kill()
-        raise RuntimeError(f"agy 超时（{timeout}s）")
+        raise PublicError(f"agy 超时（{timeout}s）")
     text = out.decode("utf-8", "replace")
     if proc.returncode != 0 and not text.strip():
-        raise RuntimeError(f"agy 退出码 {proc.returncode}: {err.decode('utf-8', 'replace')[-500:]}")
+        raise PublicError(f"agy 退出码 {proc.returncode}，请检查登录状态")
     return text
 
 
 def parse_agy_command_data(obj, now: float | None = None) -> list[Sample]:
     """agy 1.5+ 的 `agy -p /usage --output-format json`：
     command.data.groups[].buckets[] = {id, name, window: "5h"|"weekly", remaining_fraction, reset_time}"""
-    now = now or time.time()
-    groups = (((obj or {}).get("command") or {}).get("data") or {}).get("groups") or []
-    out = []
-    for g in groups:
-        gkey, gname = _group_key(g.get("name", ""))
-        for b in g.get("buckets") or []:
-            frac = b.get("remaining_fraction")
+    now = time.time() if now is None else now
+    data = obj
+    for field in ("command", "data", "groups"):
+        if not isinstance(data, dict):
+            return []
+        data = data.get(field)
+    out: dict[str, Sample] = {}
+    for g in data if isinstance(data, list) else []:
+        if not isinstance(g, dict) or not isinstance(g.get("buckets"), list):
+            continue
+        gkey, gname = _group_key(_first(g, ("name",)) or "")
+        for b in g["buckets"]:
+            if not isinstance(b, dict):
+                continue
+            frac = _number(b.get("remaining_fraction"))
             if frac is None:  # 没有 remaining_fraction 时不能当作用完
                 continue
             resets_at = parse_time(b.get("reset_time"), now)
-            win = (b.get("window") or "").lower()
+            win = str(b.get("window") or "").lower()
             if win not in ("5h", "weekly"):
                 win, _ = _window_kind(f"{b.get('id', '')} {b.get('name', '')}", resets_at, now)
             wsec = H5 if win == "5h" else WEEK
-            used = max(0.0, min(100.0, (1 - float(frac)) * 100))
-            out.append(Sample("antigravity", f"{gkey}:{win}", f"{gname} · {WIN_NAMES[win]}", used, resets_at, wsec, now))
-    return out
+            used = max(0.0, min(100.0, (1 - frac) * 100))
+            key = f"{gkey}:{win}"
+            if key not in out or used > out[key].used_pct:
+                out[key] = Sample("antigravity", key, f"{gname} · {WIN_NAMES[win]}", used, resets_at, wsec, now)
+    return list(out.values())
 
 
 def parse_agy_output(text: str, now: float | None = None) -> list[Sample]:
     text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text or "")
     try:
-        samples = parse_agy_command_data(json.loads(text), now)
-        if samples:
-            return samples
-    except (ValueError, AttributeError):
-        pass
-    samples: list[Sample] = []
-    # 1) 整体 JSON；2) stream-json / 混杂输出中逐行 JSON；3) 纯文本
-    try:
-        samples = parse_antigravity(json.loads(text), now)
+        objs = [json.loads(text)]
     except ValueError:
         objs = []
         for line in text.splitlines():
-            line = line.strip()
-            if line.startswith("{"):
+            if line.lstrip().startswith("{"):
                 try:
                     objs.append(json.loads(line))
                 except ValueError:
                     pass
-        if objs:
-            samples = parse_antigravity(objs, now)
+    # 流式输出可能分批推送窗口。同一窗口以最后一帧为准。
+    latest = {}
+    for obj in objs:
+        for sample in parse_agy_command_data(obj, now):
+            latest[sample.window] = sample
+    if latest:
+        return list(latest.values())
+    samples = parse_antigravity(objs, now)
     if not samples:
         try:
             obj = json.loads(text)
@@ -341,11 +365,33 @@ async def collect_antigravity(cmd: str, timeout: float = 90, cwd: str | None = N
             pass  # 日志写失败不影响采集
     samples = _drop_expired_reset(parse_agy_output(raw, now), now)
     if not samples:
-        raise RuntimeError(f"agy 输出中没有找到额度数据：{raw[:200]}")
+        raise PublicError("agy 输出中没有找到额度数据")
     return samples
 
 
 # ---------------------------------------------------------------- Codex
+
+def _rate_limit_lines(path: str):
+    """从文件尾分块读取，仅解析包含额度的行，允许最后一行尚未写完。"""
+    try:
+        with open(path, "rb") as f:
+            pos = f.seek(0, os.SEEK_END)
+            tail = b""
+            while pos:
+                size = min(pos, 65536)
+                pos -= size
+                f.seek(pos)
+                lines = (f.read(size) + tail).split(b"\n")
+                tail = lines[0]
+                for line in reversed(lines[1:]):
+                    if b'"rate_limits"' in line:
+                        yield line.decode("utf-8", "replace")
+            if b'"rate_limits"' in tail:
+                yield tail.decode("utf-8", "replace")
+    except OSError:
+        # 日志可能在遍历后被移动或清理，继续尝试其他会话。
+        return
+
 
 def _fetch_codex(codex_home: str) -> list[Sample]:
     root = os.path.join(os.path.expanduser(codex_home), "sessions")
@@ -353,38 +399,56 @@ def _fetch_codex(codex_home: str) -> list[Sample]:
         raise SourceUnavailable(f"未找到 Codex 会话目录：{root}")
     files = []
     for dp, _, fns in os.walk(root):
-        files += [os.path.join(dp, f) for f in fns if f.endswith(".jsonl")]
-    files.sort(key=os.path.getmtime, reverse=True)
+        for name in fns:
+            if name.endswith(".jsonl"):
+                path = os.path.join(dp, name)
+                try:
+                    files.append((os.path.getmtime(path), path))
+                except OSError:
+                    continue
+    files.sort(reverse=True)
     now = time.time()
-    for fp in files[:5]:
-        with open(fp, encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-        for line in reversed(lines):
-            if '"rate_limits"' not in line:
-                continue
+    latest = []
+    for modified, fp in files[:5]:
+        # 日志追加顺序与文件修改顺序可能不同，按事件时间比较各文件最后一条有效记录。
+        for line in _rate_limit_lines(fp):
             try:
                 obj = json.loads(line)
             except ValueError:
                 continue
             rl = _find_key(obj, "rate_limits")
-            if not rl:
+            if not isinstance(rl, dict):
+                continue
+            # 老日志没有事件时间时使用文件时间，避免每轮轮询都产生新采样。
+            observed = parse_time(obj.get("timestamp"), 0) if isinstance(obj, dict) else None
+            if observed is None or observed <= 0 or observed > now:
+                observed = modified
+            if observed > now:
                 continue
             out = []
             for slot in ("primary", "secondary"):
                 v = rl.get(slot)
-                if not v:
+                if not isinstance(v, dict):
                     continue
-                wsec = int(v.get("window_minutes", 0)) * 60 or (H5 if slot == "primary" else WEEK)
+                used = _number(v.get("used_percent"))
+                if used is None:
+                    continue
+                minutes = _number(v.get("window_minutes"))
+                wsec = int(minutes) * 60 if minutes and minutes >= 1 else (H5 if slot == "primary" else WEEK)
                 wk = "5h" if wsec <= H5 else "weekly"
-                resets_at = parse_time(v.get("resets_at"), now)
-                if resets_at is None and v.get("resets_in_seconds") is not None:
-                    resets_at = now + float(v["resets_in_seconds"])
-                used = float(v.get("used_percent", 0))
-                if resets_at and resets_at < now:  # 日志是上次使用时的，窗口已重置
+                resets_at = parse_time(v.get("resets_at"), observed)
+                after = _number(v.get("resets_in_seconds"))
+                if resets_at is None and after is not None:
+                    resets_at = observed + after
+                if resets_at is not None and resets_at <= now:
                     used, resets_at = 0.0, None
-                out.append(Sample("codex", wk, f"Codex · {WIN_NAMES[wk]}", used, resets_at, wsec, now))
+                out.append(Sample("codex", wk, f"Codex · {WIN_NAMES[wk]}", used, resets_at, wsec, observed))
             if out:
-                return out
+                if not latest or observed > latest[0].ts:
+                    latest = out
+                break
+    if latest:
+        return latest
     raise RuntimeError("没有在 Codex 会话日志里找到 rate_limits（需要先用过一次 Codex）")
 
 

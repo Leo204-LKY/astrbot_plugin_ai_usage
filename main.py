@@ -21,7 +21,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from . import agy_collectors, agy_report, claude_collectors, claude_report, codex_report, qwen_collectors, qwen_report
 from .codex_collectors import CACHE_SECONDS, CodexCollector, CodexSnapshot
 from .codex_reset_collectors import SOURCES
-from .gate import check_permission, norm_qq
+from .gate import check_permission
 from .quota import QuotaMultipliers
 from .store import Store
 
@@ -160,8 +160,13 @@ class UsagePlugin(Star):
             is_bot_admin = bool(event.is_admin())
         except Exception:
             is_bot_admin = False
+        try:
+            platform = event.get_platform_name()
+        except Exception:
+            platform = ""
         return check_permission(
             sid,
+            platform=platform,
             is_private=is_private,
             source=str(self._cfg("access", "whitelist_source", "inherit") or "inherit"),
             data_path=self.data_path,
@@ -179,7 +184,7 @@ class UsagePlugin(Star):
             try:
                 await event.send(event.plain_result(deny))
             except Exception as e:
-                logger.warning(f"[{tag}] 拒绝提示发送失败: {e}")
+                logger.warning(f"[{tag}] 拒绝提示发送失败: {type(e).__name__}")
 
     async def _notify_disabled_once(self, event: AstrMessageEvent, tag: str, msg: str) -> None:
         """模块未启用时仅首次提醒，后续静默忽略并 stop_event。"""
@@ -190,7 +195,7 @@ class UsagePlugin(Star):
         try:
             await event.send(event.plain_result(msg))
         except Exception as e:
-            logger.warning(f"[{tag}] 未启用提示发送失败: {e}")
+            logger.warning(f"[{tag}] 未启用提示发送失败: {type(e).__name__}")
 
     # ------------------------------------------------------------ 千问 /qwen
 
@@ -223,10 +228,10 @@ class UsagePlugin(Star):
                         model_id=str(self._cfg("qwen", "estimate_model", "qwen4-max") or "qwen4-max"),
                     )
                 except Exception as e:
-                    logger.error(f"[qwen] 采集异常: {e}")
+                    logger.error(f"[qwen] 采集异常: {type(e).__name__}")
                     result = qwen_collectors.missing_cli_result(configured)
                     result["missing_cli"] = False
-                    result["errors"] = [f"查询失败：{qwen_collectors.scrub(str(e))}"]
+                    result["errors"] = ["查询失败，请检查 CLI 配置后重试"]
             if result.get("ok"):
                 self._cache = (time.time(), result)
             self._record_qwen_sample(result)
@@ -243,7 +248,7 @@ class UsagePlugin(Star):
                 providers=("qwen",),
             )
         except Exception as e:
-            logger.warning(f"[qwen] 采样入库失败（不影响查询）: {e}")
+            logger.warning(f"[qwen] 采样入库失败（不影响查询）: {type(e).__name__}")
 
     async def _qwen_collect_once(self, min_gap: float = 300) -> bool:
         if min_gap and time.time() - self.store.last_ts("qwen") < min_gap:
@@ -283,14 +288,14 @@ class UsagePlugin(Star):
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logger.error(f"[qwen] 定时采集异常（下轮继续）: {e}")
+                logger.error(f"[qwen] 定时采集异常（下轮继续）: {type(e).__name__}")
             await asyncio.sleep(interval * 60)
 
     def _qwen_series(self, now: float) -> list:
         try:
             stored = self.store.since(0, providers=("qwen",))
         except Exception as e:
-            logger.warning(f"[qwen] 读采样库失败，曲线先不画: {e}")
+            logger.warning(f"[qwen] 读采样库失败，曲线先不画: {type(e).__name__}")
             return []
         return stored.get(("qwen", qwen_collectors.QWEN_WINDOW), [])
 
@@ -298,24 +303,11 @@ class UsagePlugin(Star):
     async def qwen(self, event: AstrMessageEvent):
         """查询千问 Token Plan 额度（白名单外静默忽略）"""
         if bool(self._cfg("general", "require_command_prefix", True)) and not self._has_explicit_prefix(event):
-            try:
-                logger.info(
-                    "[qwen] 裸触发已忽略（无指令前缀，按普通消息处理）msg=%r sender=%s"
-                    % (str(event.message_str or "")[:40], event.get_sender_id())
-                )
-            except Exception:
-                pass
             return
-
-        sid, is_private = self._sender_ctx(event)
-        logger.info(
-            "[qwen] 命中 msg=%r sender=%s private=%s"
-            % (str(event.message_str or "")[:40], sid, is_private)
-        )
 
         allowed, reason = self._check_access(event)
         if not allowed:
-            logger.info(f"[qwen] /qwen 被忽略：sender={norm_qq(sid) or '?'} reason={reason}")
+            logger.info(f"[qwen] /qwen 被忽略：reason={reason}")
             await self._deny(event, "qwen", reason)
             return
 
@@ -355,7 +347,7 @@ class UsagePlugin(Star):
                     or ""
                 )
             except Exception as e:
-                logger.error(f"[qwen] 出图失败，只发文本: {e}")
+                logger.error(f"[qwen] 出图失败，只发文本: {type(e).__name__}")
 
         sent = False
         if img_path:
@@ -368,7 +360,7 @@ class UsagePlugin(Star):
                 )
                 sent = True
             except Exception as e:
-                logger.error(f"[qwen] 图文发送失败，退回纯文本: {e}")
+                logger.error(f"[qwen] 图文发送失败，退回纯文本: {type(e).__name__}")
         if not sent:
             text = qwen_report.render(
                 result, now, tz_name=tz_name, settings=settings, series=series, compact=False
@@ -376,7 +368,7 @@ class UsagePlugin(Star):
             try:
                 await event.send(event.plain_result(text))
             except Exception as e:
-                logger.error(f"[qwen] 发送失败: {e}")
+                logger.error(f"[qwen] 发送失败: {type(e).__name__}")
         event.stop_event()
 
     # ------------------------------------------------------------ Antigravity /agy 与 Claude Code /claude
@@ -411,13 +403,16 @@ class UsagePlugin(Star):
                 self._quota_skipped.pop(provider, None)
             except agy_collectors.SourceUnavailable as e:
                 if provider not in self._quota_skipped:
-                    logger.info(f"[{command}] 跳过采集: {e}")
-                self._quota_skipped[provider] = str(e)
+                    logger.info(f"[{command}] 跳过采集: {type(e).__name__}")
+                self._quota_skipped[provider] = "未找到 agy，请检查命令配置" if is_agy else "未找到 Claude Code 凭据"
                 self._quota_errors.pop(provider, None)
             except Exception as e:
-                self._quota_errors[provider] = str(e)[:200]
+                self._quota_errors[provider] = (
+                    str(e) if isinstance(e, agy_collectors.PublicError)
+                    else "请检查命令、凭据或网络连接后重试"
+                )
                 self._quota_skipped.pop(provider, None)
-                logger.warning(f"[{command}] 采集失败: {e}")
+                logger.warning(f"[{command}] 采集失败: {type(e).__name__}")
             self.store.prune(
                 float(self._cfg(provider, f"{command}_retention_days", 30) or 30),
                 providers=(provider,),
@@ -459,7 +454,7 @@ class UsagePlugin(Star):
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logger.error(f"[{command}] 定时采集异常: {e}")
+                logger.error(f"[{command}] 定时采集异常: {type(e).__name__}")
             await asyncio.sleep(interval * 60)
 
     @filter.command("agy", priority=100)
@@ -510,11 +505,11 @@ class UsagePlugin(Star):
                             await event.send(event.chain_result([Comp.Plain(text), Comp.Image.fromFileSystem(path)]))
                             return
                     except Exception as e:
-                        logger.warning(f"[{command}] 图卡生成或发送失败，退回纯文本: {e}")
+                        logger.warning(f"[{command}] 图卡生成或发送失败，退回纯文本: {type(e).__name__}")
             text = report.summary_text(analyses, error, now, tz, skipped)
             await event.send(event.plain_result(text))
         except Exception as e:
-            logger.error(f"[{command}] 文本发送失败: {e}")
+            logger.error(f"[{command}] 文本发送失败: {type(e).__name__}")
         finally:
             event.stop_event()
 
@@ -592,20 +587,18 @@ class UsagePlugin(Star):
         if bool(self._cfg("general", "require_command_prefix", True)) and not self._has_explicit_prefix(event):
             return
 
+        allowed, reason = self._check_access(event)
+        if not allowed:
+            logger.info(f"[codex] 访问结果：{reason}")
+            await self._deny(event, "codex", reason)
+            return
+        if not bool(self._cfg("codex", "codex_enable", False)):
+            await self._notify_disabled_once(event, "codex", "Codex 额度采集未启用（codex_enable）。")
+            return
+        self._disabled_notified.discard("codex")
         text = "Codex 额度暂时无法查询，请稍后发送 /codex 刷新。"
         try:
-            sid, is_private = self._sender_ctx(event)
             force = any(arg in {"刷新", "refresh"} for arg in str(event.message_str or "").lower().split()[1:])
-            logger.info(f"[codex] 命中 refresh={force} private={is_private}")
-            allowed, reason = self._check_access(event)
-            if not allowed:
-                logger.info(f"[codex] 访问结果：{reason}")
-                await self._deny(event, "codex", reason)
-                return
-            if not bool(self._cfg("codex", "codex_enable", False)):
-                await self._notify_disabled_once(event, "codex", "Codex 额度采集未启用（codex_enable）。")
-                return
-            self._disabled_notified.discard("codex")
             snapshot = await self._codex_collect_once(force=force)
             now = time.time()
             tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
@@ -652,4 +645,4 @@ class UsagePlugin(Star):
             except asyncio.CancelledError:
                 pass
             except Exception as e:
-                logger.warning(f"[usage] 后台任务退出时异常（忽略）: {e}")
+                logger.warning(f"[usage] 后台任务退出时异常（忽略）: {type(e).__name__}")

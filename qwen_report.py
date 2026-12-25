@@ -100,8 +100,9 @@ def _fmt_tokens_exact(n) -> str:
 
 def _settings(settings: dict | None) -> dict:
     s = settings or {}
+    hit = s.get("estimate_cache_hit")
     return {
-        "cache_hit": float(s.get("estimate_cache_hit", 0.93) or 0.93),
+        "cache_hit": float(0.93 if hit in (None, "") else hit),
         "output_ratio": float(s.get("estimate_output_ratio", 0.008) or 0.0),
         "model": str(s.get("estimate_model", "qwen4-max") or "qwen4-max"),
     }
@@ -376,7 +377,7 @@ def _render_missing_cli(result: dict) -> str:
     node_ok = bool(result.get("node_present"))
     lines = ["没查到 Qwen Token Plan 额度", "", "这台机器上没有可用的 qianwen CLI，所以查不了。"]
     if configured:
-        lines.append(f"配置里写的命令是：{configured}（没找到）")
+        lines.append("未找到配置的命令，请检查 qianwen_command。")
     if node_ok:
         lines += [
             "这台机器已经有 Node，只差 CLI 和登录：",

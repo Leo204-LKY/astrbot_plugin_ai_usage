@@ -111,7 +111,7 @@
 1. 在 WebUI 中开启 `codex_enable`（默认 `false`）。
 2. 支持**在线优先 + 离线自动兜底**两种模式：
    - **在线模式（优先）**：配置 `codex_auth_dir`（`cliproxyapi` 认证文件目录，留空默认 `./cliproxyapi/auth`）；需要代理时填写 `codex_proxy_url`（例如 `http://127.0.0.1:7890`，留空直连）。
-   - **离线兜底（自动回退）**：无在线认证文件或在线查询失败时，自动读取 `codex_home`（默认 `"~/.codex"`）下 `sessions` 会话日志中的最近使用记录。
+   - **离线兜底（自动回退）**：无在线认证文件或在线查询失败时，自动读取 `codex_home`（默认 `"~/.codex"`）下 `sessions` 会话日志中的最近使用记录。离线采样和相对重置时间以日志事件时间为准，旧日志缺少时间时使用文件修改时间。
 3. 常用配置项与默认值：
    - `codex_cache_seconds`：`120`（查询缓存时长，单位秒；发 `/codex 刷新` 可强制跳过缓存）
    - `codex_auto_collect`：`true`（是否开启后台定时采集）
@@ -169,9 +169,20 @@
 | `general.require_command_prefix` | `true` | 开启后私聊直接发送裸词 `agy`/`qwen`/`codex` 不会触发，需带 `/`、`／`、`!` 前缀或 `@` / 引用 |
 | `access.gate_enabled` | `true` | 白名单拦截总开关；关闭后所有人可用 |
 | `access.whitelist_source` | `"inherit"` | 白名单模式，支持 `inherit` / `custom` / `off`（详见下方说明） |
-| `access.admin_ids` | `[]` | 本插件管理员 QQ 号列表，在私聊与群聊中均放行 |
+| `access.admin_ids` | `[]` | 本插件管理员用户 ID 列表，在私聊与群聊中均放行 |
 | `access.whitelist_file` | `""` | 白名单 JSON 文件路径；留空自动使用 `data/plugin_data/astrbot_plugin_ai_usage/work_whitelist.json` |
 | `access.deny_message` | `""` | 非白名单用户触发时的提示语；留空则静默拦截不回复（并阻止后续 LLM 响应） |
+
+**白名单兼容与迁移**
+
+`admin_ids`、文件中的 `admins` 和 `members` 均支持 `平台名:用户ID`。平台名使用 AstrBot 适配器名称，用户 ID 区分大小写。旧版 5～11 位纯数字 QQ 号仍可直接用于 `aiocqhttp`，也可沿用成员对象的 `qq` 或 `id` 字段。其他平台请补齐平台名前缀，尤其是之前使用纯数字 ID 的 Telegram 用户。无法识别平台时不匹配本地白名单。
+
+```json
+{
+  "admins": ["123456789", "telegram:123456789"],
+  "members": [{"qq": "987654321"}, {"id": "lark:ou_example"}, "discord:123456789012345678"]
+}
+```
 
 **三种 `whitelist_source` 模式说明**：
 
@@ -186,7 +197,7 @@
 - **统一采样库**：采样记录保存在 `data/plugin_data/astrbot_plugin_ai_usage/usage.db`（SQLite），各平台通过 `provider` 字段独立隔离与清理。
 - **周期感知清理**：执行过期清理时，系统会自动保护每个平台窗口的**当前周期**与**最近一个有效上周期**，避免超过保留天数后丢失参考曲线。
 - **可选原始日志**：Antigravity 开启 `keep_raw_log`（默认 `true`）时，原始输出按天保存在 `data/plugin_data/astrbot_plugin_ai_usage/raw/agy-YYYY-MM-DD.jsonl`，超过 `raw_log_days`（默认 30 天）自动清理；不需要排障时可关闭。
-- **本地只读凭据与隐私安全**：本插件仅在本地以只读方式调用 CLI 或读取本地凭据/会话文件（如 `~/.claude/.credentials.json`、`~/.codex`、`codex_auth_dir`），**绝不上传任何凭据、Token 或聊天内容到第三方服务器**；错误提示与日志均做脱敏处理。
+- **本地只读凭据与隐私安全**：本插件仅在本地以只读方式调用 CLI 或读取本地凭据/会话文件（如 `~/.claude/.credentials.json`、`~/.codex`、`codex_auth_dir`），**绝不上传任何凭据、Token 或聊天内容到第三方服务器**；聊天中的采集错误提示不回显原始命令输出或本地凭据路径。开启原始日志时，请限制数据目录的访问权限。
 
 ---
 
@@ -194,6 +205,7 @@
 
 ```text
 astrbot_plugin_ai_usage/
+├── tests/                # 安装依赖后运行 python -m unittest discover -s tests
 ├── main.py               # 插件入口、指令路由与后台采集调度
 ├── store.py              # 周期感知 SQLite 多来源采样库
 ├── pace.py               # 7:3 混合预测、逆向结算与统一绘图引擎

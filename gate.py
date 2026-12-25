@@ -26,12 +26,19 @@ from pathlib import Path
 _DEFAULT_ADMIN_IDS = ()
 
 
-def norm_qq(raw) -> str:
-    """把任意输入规整成纯数字 QQ 号（5~11 位，其余视为无效）。"""
-    s = re.sub(r"\D", "", str(raw if raw is not None else ""))
-    if not s or len(s) < 5 or len(s) > 11:
+def _identity(raw, platform: str) -> str:
+    """旧版裸 QQ 号仅匹配 OneBot，其他平台必须显式指定。"""
+    if isinstance(raw, dict):
+        raw = raw.get("id") or raw.get("qq")
+    if type(raw) not in (str, int):
         return ""
-    return s
+    value = str(raw).strip()
+    if ":" in value:
+        prefix, _, uid = value.partition(":")
+        return uid.strip() if platform and prefix.strip().lower() == platform else ""
+    if platform == "aiocqhttp" and re.fullmatch(r"[0-9]{5,11}", value):
+        return value
+    return ""
 
 
 def _read_json(path: Path) -> dict:
@@ -49,6 +56,7 @@ def _read_json(path: Path) -> dict:
 
 def _sets_from_whitelist(
     wl_file: Path,
+    platform: str,
     extra_admin_ids=(),
     default_admins=_DEFAULT_ADMIN_IDS,
 ) -> tuple[set[str], set[str]]:
@@ -56,23 +64,16 @@ def _sets_from_whitelist(
     admins: set[str] = set()
     members: set[str] = set()
     data = _read_json(Path(wl_file))
-    for x in data.get("admins") or []:
-        n = norm_qq(x)
-        if n:
-            admins.add(n)
-    for item in data.get("members") or []:
-        if isinstance(item, dict):
-            mid = norm_qq(item.get("id") or item.get("qq"))
-        else:
-            mid = norm_qq(item)
-        if mid:
-            members.add(mid)
+    for field, target in (("admins", admins), ("members", members)):
+        values = data.get(field)
+        if isinstance(values, list):
+            target.update(uid for item in values if (uid := _identity(item, platform)))
     if isinstance(extra_admin_ids, (list, tuple, set)):
         parts = [str(x) for x in extra_admin_ids]
     else:
         parts = re.split(r"[,，;；\s]+", str(extra_admin_ids or ""))
     for p in parts:
-        n = norm_qq(p)
+        n = _identity(p, platform)
         if n:
             admins.add(n)
     if not admins:
@@ -102,6 +103,7 @@ def check_permission(
     admin_ids=(),
     gate_enabled: bool = True,
     is_bot_admin: bool = False,
+    platform: str = "aiocqhttp",
 ) -> tuple[bool, str]:
     """返回 (是否允许使用指令, 原因)。
 
@@ -116,8 +118,9 @@ def check_permission(
     if mode == "inherit" and is_bot_admin:
         return True, "bot_admin"
 
-    sid = norm_qq(sender_id)
-    if not sid:
+    platform = str(platform or "").strip().lower()
+    sid = str(sender_id).strip() if type(sender_id) in (str, int) else ""
+    if not sid or not platform:
         return False, "unknown_sender"
 
     raw = str(whitelist_file or "").strip()
@@ -127,7 +130,7 @@ def check_permission(
     else:
         p = Path(data_path) / "plugin_data" / "astrbot_plugin_ai_usage" / "work_whitelist.json"
 
-    admins, members = _sets_from_whitelist(p, admin_ids, _DEFAULT_ADMIN_IDS)
+    admins, members = _sets_from_whitelist(p, platform, admin_ids, _DEFAULT_ADMIN_IDS)
     if sid in admins:
         return True, "admin"
     if is_private:

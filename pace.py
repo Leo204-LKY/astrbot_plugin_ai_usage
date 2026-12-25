@@ -115,8 +115,6 @@ def same_window(a, b) -> bool:
             and abs(a.resets_at - b.resets_at) < 600
             and b.used_pct >= old_used - min(DROP_PCT, old_used * 0.1)
         )
-    if a.used_pct < IDLE_PCT and b.used_pct < IDLE_PCT:
-        return True  # 非滚动的 0% 点保持在原段内
     if b.used_pct < a.used_pct - DROP_PCT:
         return False  # 用量明显回落 = 重置了，即使 reset_time 没变
     if a.resets_at is None or b.resets_at is None:

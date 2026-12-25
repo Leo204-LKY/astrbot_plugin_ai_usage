@@ -9,7 +9,7 @@ import subprocess
 import time
 import urllib.request
 
-from .agy_collectors import H5, WEEK, WIN_NAMES, Sample, SourceUnavailable, parse_time
+from .agy_collectors import H5, WEEK, WIN_NAMES, PublicError, Sample, SourceUnavailable, parse_time
 
 
 def _claude_token(cred_path: str) -> str:
@@ -28,10 +28,10 @@ def _claude_token(cred_path: str) -> str:
     oauth = data.get("claudeAiOauth") or {}
     tok = oauth.get("accessToken")
     if not tok:
-        raise RuntimeError("凭据里没有 accessToken")
+        raise PublicError("凭据里没有 accessToken")
     exp = oauth.get("expiresAt")
     if exp and exp / 1000 < time.time():
-        raise RuntimeError("Claude Code token 已过期，在服务器上运行一次 claude 刷新")
+        raise PublicError("Claude Code token 已过期，在服务器上运行一次 claude 刷新")
     return tok
 
 
