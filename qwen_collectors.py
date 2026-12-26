@@ -22,7 +22,7 @@ import subprocess
 import time
 from datetime import datetime
 
-from .agy_collectors import Sample
+from .agy_collectors import Sample, parse_time
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # 万一 CLI 把凭据打到 stderr，先把这类片段抹掉再往日志/回复里放
@@ -341,6 +341,7 @@ def normalize_tokenplan(obj: dict) -> dict:
             "used_pct": _num(mc.get("usedPct")),
             "remaining_pct": _num(mc.get("remainingPct")),
             "reset_time": mc.get("resetTime") or (tiers[0]["reset_at"] if tiers else ""),
+            "monthly_reset_time": mc.get("resetTime"),
             "total": _num(stotal.get("totalValue")),
             "remaining": _num(stotal.get("surplusValue")),
             "seats": _int(stotal.get("seats")) or 0,
@@ -605,6 +606,19 @@ async def collect(
     indiv = editions.get("individual") or {}
     team = editions.get("team") or {}
     legacy = (tp or {}).get("legacy") or {}
+
+    if indiv or team or legacy:
+        # 与图表的订阅日期回退分开。明确的空值用于清除上一条提醒计划。
+        result["monthly_reset_at"] = None
+        if str(indiv.get("status") or "").lower() == "active":
+            deadline = parse_time(indiv.get("monthly_reset_time"), absolute_only=True)
+            if deadline is None:
+                dates = {parse_time(tier["reset_at"], absolute_only=True) for tier in indiv["tiers"]
+                         if str(tier["window"]).strip().lower() in ("month", "monthly")}
+                dates.discard(None)
+                if len(dates) == 1:
+                    deadline = dates.pop()
+            result["monthly_reset_at"] = deadline
 
     if indiv and str(indiv.get("status") or "").lower() not in ("not_subscribed", ""):
         # —— 个人版：优先。绝对额度靠 planlist 的档位总额 × 剩余百分比算 ——

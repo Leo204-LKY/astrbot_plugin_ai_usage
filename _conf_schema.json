@@ -266,6 +266,18 @@
         "default": 45,
         "hint": "超过该天数的历史采样会自动清理，建议不少于 35 天以覆盖整月曲线"
       },
+      "qwen_monthly_reset_push": {
+        "description": "个人版月度额度重置提醒",
+        "type": "bool",
+        "default": false,
+        "hint": "启用千问并填写接收会话后，按个人版月度额度重置时间提醒一次"
+      },
+      "qwen_reset_targets": {
+        "description": "重置提醒接收会话",
+        "type": "list",
+        "default": [],
+        "hint": "每行一个群聊或私聊的 AstrBot unified_msg_origin，留空不发送"
+      },
       "estimate_model": {
         "description": "折算参考模型",
         "type": "string",

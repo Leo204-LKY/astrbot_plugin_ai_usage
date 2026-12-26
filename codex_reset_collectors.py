@@ -53,6 +53,8 @@ class Reset:
         return " · ".join(filter(None, parts)) + (f"\n{self.url}" if self.url else "")
 
     def notification(self, tz) -> str:
+        if self.source == "qwen:monthly":
+            return f"🔄 千问 Token Plan · 月度额度已到重置时间\n{_format_time(self.announced, tz)}"
         if self.source.startswith("antigravity:"):
             label = "每周" if self.window == "weekly" else "5 小时"
             return (f"🔄 Antigravity · {label}额度已到重置时间\n"

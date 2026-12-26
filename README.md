@@ -114,6 +114,10 @@
    - `estimate_cache_hit`：`0.93`（估算输入缓存命中率，范围 `0~1`）
    - `estimate_output_ratio`：`0.008`（估算输出 Token 占比，范围 `0~1`）
 
+**个人版月度额度重置提醒（可选）**：启用千问后，开启 `qwen_monthly_reset_push`（默认关闭），在 `qwen_reset_targets` 每行填写一个群聊或私聊的完整 [AstrBot 会话标识 unified_msg_origin](https://docs.astrbot.app/en/dev/star/guides/send-message.html)，保存后重载插件。
+
+插件使用个人版额度的 `monthlyCredits.resetTime`，也支持有明确月度标识的档位 `resetAt`。到点向每个配置会话提醒一次，时间跟随通用设置。开启后台采集可自动更新下次重置时间，关闭后台采集时可用 `/qwen 刷新` 更新。
+
 #### Codex（`codex` 分组）
 
 1. 在 WebUI 中开启 `codex_enable`（默认 `false`）。

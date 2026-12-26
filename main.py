@@ -104,6 +104,7 @@ class UsagePlugin(Star):
         for provider, prefix, enable_key, supported_windows in (
             ("claude", "claude", "enable_claude", ("weekly", "5h")),
             ("antigravity", "agy", "agy_enable", ("weekly", "5h")),
+            ("qwen", "qwen", "qwen_enable", ("monthly",)),
         ):
             if not self._cfg(provider, enable_key, False):
                 continue
@@ -257,13 +258,22 @@ class UsagePlugin(Star):
 
     def _record_qwen_sample(self, result: dict) -> None:
         try:
-            sample = qwen_collectors.quota_sample(result)
-            if not sample:
+            now = time.time()
+            chart = qwen_collectors.quota_sample(result, now)
+            samples = [chart] if chart else []
+            if "qwen" in self._quota_reset_routes and "monthly_reset_at" in result:
+                windows, targets = self._quota_reset_routes["qwen"]
+                self.store.queue_due_resets(windows, targets, now, provider="qwen")
+                samples.append(agy_collectors.Sample(
+                    "qwen-reset", "monthly", qwen_collectors.QWEN_LABEL, 0,
+                    result["monthly_reset_at"], 30 * 86400, now,
+                ))
+            if not samples:
                 return
-            self.store.add([sample])
+            self.store.add(samples)
             self.store.prune(
                 float(self._cfg("qwen", "qwen_retention_days", 45) or 45),
-                providers=("qwen",),
+                providers=("qwen", "qwen-reset"),
             )
         except Exception as e:
             logger.warning(f"[qwen] 采样入库失败（不影响查询）: {type(e).__name__}")

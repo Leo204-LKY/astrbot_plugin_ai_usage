@@ -165,6 +165,73 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(plan["used_pct"], 0)
             self.assertEqual(qwen_report._settings(self.bot._qwen_settings())["cache_hit"], 0)
 
+    async def test_qwen_monthly_reset_delivery(self):
+        plugin = type(self.bot)
+        group = "aiocqhttp:GroupMessage:42"
+        private = "aiocqhttp:FriendMessage:23"
+        now = int(time.time())
+        with (
+            patch(f"{plugin.__module__}.get_astrbot_data_path", return_value=self.root / "qwen-reset"),
+            patch(f"{plugin.__module__}.time.time", return_value=now - 150),
+            patch.object(plugin, "_reset_loop", new_callable=AsyncMock),
+        ):
+            bot = plugin(None, {"general": {"timezone": "Asia/Shanghai"}, "qwen": {
+                "qwen_enable": True, "qwen_auto_collect": False, "qwen_monthly_reset_push": True,
+                "qwen_reset_targets": [group, private, group],
+            }})
+        self.addCleanup(bot.store.db.close)
+        self.addAsyncCleanup(bot.terminate)
+        self.assertIsNotNone(bot._reset_task)
+        bot.context = Mock(send_message=AsyncMock(return_value=True))
+
+        deadline = datetime.fromtimestamp(now - 60, timezone.utc).isoformat()
+        individual = {
+            "status": "active", "period": {"end": deadline}, "monthlyCredits": {"usedPct": 30},
+            "tiers": [{"windowType": "weekly", "resetAt": deadline}],
+        }
+
+        async def collect_at(stamp, status):
+            async def fetch(_cmd, args, *rest, **kwargs):
+                return status if "status" in args else {}
+
+            with (
+                patch(f"{plugin.__module__}.time.time", return_value=stamp),
+                patch.object(qw, "resolve_cli", return_value="cli"),
+                patch.object(qw, "fetch_json", side_effect=fetch),
+            ):
+                return await bot._qwen_result(force=True)
+
+        result = await collect_at(now - 120, {"individual": individual})
+        self.assertIsNone(result["monthly_reset_at"])
+        self.assertIsNotNone(qw.cycle_window(result)[1])
+        result = await collect_at(now - 100, {"individual": {
+            **individual, "tiers": individual["tiers"] + [{"windowType": "MONTHLY", "resetAt": deadline}],
+        }})
+        self.assertEqual(result["monthly_reset_at"], now - 60)
+
+        next_deadline = datetime.fromtimestamp(now + 60, timezone.utc).isoformat()
+        result = await collect_at(now, {"individual": {
+            **individual, "monthlyCredits": {"resetTime": next_deadline},
+        }})
+        self.assertEqual(result["monthly_reset_at"], now + 60)
+        with patch(f"{plugin.__module__}.MessageChain") as chain:
+            chain.return_value.message.side_effect = lambda message: message
+            await bot._push_resets()
+            await bot._push_resets()
+
+        calls = bot.context.send_message.await_args_list
+        self.assertCountEqual([call.args[0] for call in calls], [group, private])
+        for call in calls:
+            self.assertIn("千问 Token Plan · 月度额度已到重置时间", call.args[1])
+            self.assertIn("UTC+8", call.args[1])
+        self.assertEqual(bot.store.reset_events(0), [])
+
+        team = {"team": {"status": "active", "monthlyCredits": {"resetTime": next_deadline}}}
+        result = await collect_at(now + 10, team)
+        self.assertIsNone(result["monthly_reset_at"])
+        bot.store.queue_due_resets({"monthly"}, {group, private}, now + 90, provider="qwen")
+        self.assertEqual(bot.store.pending_resets(), [])
+
     async def test_no_raw_errors(self):
         secret = "/secret/path eyJabc.def.ghi"
         with patch.object(qw, "run", return_value=(2, secret, secret)):

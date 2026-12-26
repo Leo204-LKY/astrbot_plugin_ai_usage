@@ -135,11 +135,11 @@ class Store:
         events = []
         for window in windows:
             source = quota_reset_source(provider, window, account)
-            if provider == "claude":
+            if provider in ("claude", "qwen"):
                 rows = self.db.execute(
                     "SELECT window, resets_at, ts, '' FROM samples WHERE provider=? AND window=? "
                     "ORDER BY ts DESC, rowid DESC LIMIT 1",
-                    (provider, window),
+                    ("qwen-reset" if provider == "qwen" else provider, window),
                 )
             elif provider == "antigravity":
                 rows = self.db.execute(
