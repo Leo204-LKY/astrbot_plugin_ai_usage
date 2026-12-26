@@ -167,6 +167,24 @@
         "type": "int",
         "default": 30,
         "hint": "超过该天数的 Claude Code 历史采样点会自动清理"
+      },
+      "claude_5h_reset_push": {
+        "description": "5 小时额度重置提醒",
+        "type": "bool",
+        "default": false,
+        "hint": "需启用 Claude Code 并填写接收会话。按最近采集到的 5 小时额度重置时间提醒一次"
+      },
+      "claude_weekly_reset_push": {
+        "description": "7 天额度重置提醒",
+        "type": "bool",
+        "default": false,
+        "hint": "需启用 Claude Code 并填写接收会话。按最近采集到的 7 天通用额度重置时间提醒一次"
+      },
+      "claude_reset_targets": {
+        "description": "重置提醒接收会话",
+        "type": "list",
+        "default": [],
+        "hint": "每行一个群聊或私聊的 AstrBot unified_msg_origin，留空不发送。群聊全员可见"
       }
     }
   },

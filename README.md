@@ -91,6 +91,10 @@
 2. 在 WebUI 中开启 `enable_claude`（默认 `false`），按需调整 `claude_credentials_path`（默认 `"~/.claude/.credentials.json"`）。
 3. 发送 `/claude` 查询 Claude Code 额度。后台采集间隔 `claude_interval_minutes` 默认 30 分钟（最低 5 分钟），消耗速率统计窗口 `claude_rate_lookback_hours` 默认 24 小时，采样保留 `claude_retention_days` 默认 30 天。
 
+**额度重置提醒（可选）**：启用 Claude Code 后，可分别开启 `claude_5h_reset_push`（5 小时）和 `claude_weekly_reset_push`（7 天通用额度）。两项默认关闭。在 `claude_reset_targets` 每行填写一个群聊或私聊的完整 [AstrBot 会话标识 unified_msg_origin](https://docs.astrbot.app/en/dev/star/guides/send-message.html)，保存后重载插件。留空则不发送。
+
+插件使用最近一次记录的窗口重置时间，每 10 秒检查待到期的窗口。到点后，每个窗口向每个配置会话提醒一次。Bot 在通用设置的时区下显示时间（如 `UTC+8`）。下次重置时间由后续采集更新，缺少重置时间的窗口不安排提醒。
+
 #### 千问 Token Plan（`qwen` 分组）
 
 1. 在本机安装并登录 `qianwen` CLI。

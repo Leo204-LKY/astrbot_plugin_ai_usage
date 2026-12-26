@@ -20,7 +20,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from . import agy_collectors, agy_report, claude_collectors, claude_report, codex_report, qwen_collectors, qwen_report
 from .codex_collectors import CACHE_SECONDS, CodexCollector, CodexSnapshot
-from .codex_reset_collectors import SOURCES, fetch_status
+from .codex_reset_collectors import SOURCES, fetch_status, quota_reset_source
 from .gate import check_permission
 from .quota import QuotaMultipliers
 from .store import Store
@@ -92,17 +92,30 @@ class UsagePlugin(Star):
         if self._cfg("codex", "codex_enable", False) and self._cfg("codex", "codex_reset_monitor", False):
             sources = set(self._cfg("codex", "codex_reset_sources", list(SOURCES)) or []) & SOURCES.keys()
             if self._cfg("codex", "codex_reset_push", False):
-                self._reset_targets = {target.strip() for target in self._cfg("codex", "codex_reset_targets", []) or []
-                                       if isinstance(target, str) and target.count(":") >= 2}
+                self._reset_targets = self._configured_reset_targets("codex")
         self._reset_windows = set()
         if self._reset_targets:
             if self._cfg("codex", "codex_weekly_reset_push", False):
                 self._reset_windows.add("weekly")
             if self._cfg("codex", "codex_5h_reset_push", False):
                 self._reset_windows.add("5h")
+        self._quota_reset_routes: dict[str, tuple[set[str], set[str]]] = {}
         watches = {"source:" + name for name in sources | self._reset_windows}
+        for provider, prefix, enable_key, supported_windows in (
+            ("claude", "claude", "enable_claude", ("weekly", "5h")),
+        ):
+            if not self._cfg(provider, enable_key, False):
+                continue
+            targets = self._configured_reset_targets(provider, prefix)
+            windows = {window for window in supported_windows
+                       if self._cfg(provider, f"{prefix}_{window}_reset_push", False)}
+            if targets and windows:
+                self._quota_reset_routes[provider] = (windows, targets)
+                watches.update(f"target:{provider}:{target}" for target in targets)
+                watches.update("source:" + quota_reset_source(provider, window)
+                               for window in windows)
         self.store.configure_watch(watches | self._reset_targets, time.time())
-        if sources or self._reset_windows:
+        if sources or self._reset_windows or self._quota_reset_routes:
             self._reset_task = asyncio.create_task(self._reset_loop(sources))
 
         # 千问部分：后台定时采集（CLI 没有历史序列，曲线只能靠插件自己攒采样）
@@ -127,6 +140,10 @@ class UsagePlugin(Star):
         except (ValueError, OverflowError):
             logger.warning(f"[{section}] {key} 格式无效，周额度继续使用原始百分比")
             return None
+
+    def _configured_reset_targets(self, provider: str, prefix: str = "") -> set[str]:
+        return {target.strip() for target in self._cfg(provider, f"{prefix or provider}_reset_targets", []) or []
+                if isinstance(target, str) and target.count(":") >= 2}
 
     def _has_explicit_prefix(self, event: AstrMessageEvent) -> bool:
         """这次唤醒是不是「带指令前缀」或「@/引用」，而不是私聊里光秃秃一句裸词。"""
@@ -396,7 +413,14 @@ class UsagePlugin(Star):
                 return
             try:
                 collect = self._collect_agy if is_agy else self._collect_claude
-                self.store.add(await collect())
+                samples = await collect()
+                if provider in self._quota_reset_routes:
+                    # 到期后首次采集可能已经返回新周期，先保留刚到期的提醒。
+                    windows, targets = self._quota_reset_routes[provider]
+                    self.store.queue_due_resets(
+                        windows, targets, time.time(), provider=provider
+                    )
+                self.store.add(samples)
                 if is_agy:
                     self._agy_weekly_collected = True
                 self._quota_errors.pop(provider, None)
@@ -533,6 +557,7 @@ class UsagePlugin(Star):
 
     async def _reset_loop(self, sources: set[str]):
         interval = max(1, int(self._cfg("codex", "codex_reset_interval_minutes", 10) or 10))
+        has_scheduled_resets = bool(self._reset_windows or self._quota_reset_routes)
         next_poll = 0.0
         while True:
             poll = time.monotonic() >= next_poll
@@ -551,11 +576,16 @@ class UsagePlugin(Star):
                 except Exception as exc:
                     logger.warning(f"[codex] 重置公告采集失败 {name}: {type(exc).__name__}")
             try:
-                self.store.queue_due_resets(self._reset_windows, self._reset_targets, time.time())
+                now = time.time()
+                self.store.queue_due_resets(self._reset_windows, self._reset_targets, now)
+                for provider, (windows, targets) in self._quota_reset_routes.items():
+                    self.store.queue_due_resets(
+                        windows, targets, now, provider=provider
+                    )
                 await self._push_resets()
             except Exception as exc:
-                logger.warning(f"[codex] 读取待推送公告失败: {type(exc).__name__}")
-            await asyncio.sleep(10 if self._reset_windows else interval * 60)
+                logger.warning(f"[usage] 读取待推送重置提醒失败: {type(exc).__name__}")
+            await asyncio.sleep(10 if has_scheduled_resets else interval * 60)
 
     async def _push_resets(self):
         async with self._reset_send_lock:
@@ -564,7 +594,9 @@ class UsagePlugin(Star):
     async def _deliver_resets(self):
         tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
         for target, event in self.store.pending_resets():
-            if target not in self._reset_targets:
+            provider, scoped, _ = event.source.partition(":")
+            targets = self._quota_reset_routes.get(provider, (set(), set()))[1] if scoped else self._reset_targets
+            if target not in targets:
                 continue
             try:
                 text = event.notification(tz)
@@ -573,7 +605,7 @@ class UsagePlugin(Star):
                     raise RuntimeError("Delivery failed")
                 self.store.mark_sent(event.key, target)
             except Exception as exc:
-                logger.warning(f"[codex] 重置公告发送失败，将重试: {type(exc).__name__}")
+                logger.warning(f"[usage] 重置提醒发送失败，将重试: {type(exc).__name__}")
 
     async def _codex_loop(self):
         await asyncio.sleep(15)

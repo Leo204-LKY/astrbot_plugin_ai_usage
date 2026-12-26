@@ -8,6 +8,10 @@ from datetime import datetime
 import aiohttp
 
 
+def quota_reset_source(provider: str, window: str) -> str:
+    return f"{provider}:{window}" if provider != "codex" else window
+
+
 def _format_time(ts: float, tz) -> str:
     stamp = datetime.fromtimestamp(ts, tz)
     offset = stamp.strftime("%z")
@@ -47,6 +51,9 @@ class Reset:
         return " · ".join(filter(None, parts)) + (f"\n{self.url}" if self.url else "")
 
     def notification(self, tz) -> str:
+        if self.source in ("claude:weekly", "claude:5h"):
+            label = "7 天" if self.window == "weekly" else "5 小时"
+            return f"🔄 Claude Code · {label}额度已到重置时间\n{_format_time(self.announced, tz)}"
         if self.source in ("weekly", "5h"):
             label = "每周" if self.source == "weekly" else "5 小时"
             return f"🔄 Codex {label}额度已重置\n重置：{_format_time(self.announced, tz)}"

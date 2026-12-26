@@ -289,6 +289,69 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.pending_resets(), [])
         self.assertEqual(db.reset_events(0), [])
 
+    async def test_claude_reset_delivery(self):
+        plugin = type(self.bot)
+        group = "aiocqhttp:GroupMessage:42"
+        private = "aiocqhttp:FriendMessage:23"
+        codex_target = "aiocqhttp:GroupMessage:99"
+        now = int(time.time())
+        with (
+            patch(f"{plugin.__module__}.get_astrbot_data_path", return_value=self.root / "reset"),
+            patch(f"{plugin.__module__}.time.time", return_value=now - 120),
+            patch.object(plugin, "_quota_loop", new_callable=AsyncMock),
+            patch.object(plugin, "_reset_loop", new_callable=AsyncMock),
+        ):
+            bot = plugin(None, {
+                "general": {"timezone": "Asia/Shanghai"},
+                "claude": {
+                    "enable_claude": True, "claude_5h_reset_push": True, "claude_weekly_reset_push": True,
+                    "claude_reset_targets": [group, private, group],
+                },
+                "codex": {
+                    "codex_enable": True, "codex_auto_collect": False, "codex_reset_monitor": True,
+                    "codex_reset_push": True, "codex_reset_sources": [], "codex_weekly_reset_push": True,
+                    "codex_reset_targets": [codex_target],
+                },
+            })
+        self.addAsyncCleanup(bot.terminate)
+        self.addCleanup(bot.store.db.close)
+        self.assertIsNotNone(bot._reset_task)
+
+        bot.store.add([
+            agy.Sample("claude", "5h", "", 30, now - 60, agy.H5, now - 100),
+            agy.Sample("claude", "weekly", "", 50, now - 50, agy.WEEK, now - 100),
+            agy.Sample("claude", "weekly-sonnet", "", 10, now - 45, agy.WEEK, now - 100),
+            agy.Sample("codex", "account:weekly", "", 30, now - 40, agy.WEEK, now - 100),
+        ])
+        with patch.object(bot, "_collect_claude", new=AsyncMock(return_value=[
+            agy.Sample("claude", "5h", "", 0, now + agy.H5, agy.H5, now),
+        ])):
+            await bot._collect_quota("claude", "claude")
+
+        bot.context = Mock(send_message=AsyncMock(return_value=True))
+        with (
+            patch(f"{plugin.__module__}.MessageChain") as chain,
+            patch(f"{plugin.__module__}.asyncio.sleep", new=AsyncMock(side_effect=StopAsyncIteration)),
+        ):
+            chain.return_value.message.side_effect = lambda text: text
+            for _ in range(2):
+                with self.assertRaises(StopAsyncIteration):
+                    await bot._reset_loop(set())
+        calls = bot.context.send_message.await_args_list
+        self.assertCountEqual([call.args[0] for call in calls], [group, private, group, private, codex_target])
+        for call in calls:
+            target, message = call.args
+            if target == codex_target:
+                self.assertIn("Codex 每周额度已重置", message)
+            else:
+                self.assertIn("Claude Code", message)
+                self.assertIn("UTC+8", message)
+        for target in (group, private):
+            messages = [call.args[1] for call in calls if call.args[0] == target]
+            self.assertIn("5 小时额度已到重置时间", messages[0])
+            self.assertIn("7 天额度已到重置时间", messages[1])
+        self.assertEqual(bot.store.reset_events(0), [])
+
     async def test_grouped_access_and_disabled_gate(self):
         self.event.get_platform_name.return_value = "telegram"
         self.bot.config["access"] = {"admin_ids": ["telegram:12345"], "whitelist_source": "own"}

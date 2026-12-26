@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from .agy_collectors import Sample
-from .codex_reset_collectors import Reset
+from .codex_reset_collectors import Reset, quota_reset_source
 from .pace import find_prev_cycle, segments
 
 
@@ -39,7 +39,6 @@ class Store:
             for (name,) in self.db.execute("SELECT name FROM codex_watch").fetchall():
                 if name not in names:
                     self.db.execute("DELETE FROM codex_watch WHERE name=?", (name,))
-                    self.db.execute("DELETE FROM codex_delivery WHERE target=? AND sent IS NULL", (name,))
             self.db.executemany("INSERT OR IGNORE INTO codex_watch VALUES (?,?)",
                                 [(name, now) for name in names])
 
@@ -71,16 +70,18 @@ class Store:
                         [(event.key, target) for target in targets],
                     )
                 elif inserted.rowcount and event.announced > starts["source:" + event.source]:
+                    provider, sep, _ = event.source.partition(":")
+                    prefix = f"target:{provider}:" if sep else ""
                     self.db.executemany(
                         "INSERT OR IGNORE INTO codex_delivery VALUES (?,?,NULL)",
-                        [(event.key, target) for target in targets if event.announced > starts[target]],
+                        [(event.key, target) for target in targets if event.announced > starts[prefix + target]],
                     )
             self.db.execute("DELETE FROM codex_events WHERE announced < ?", (now - 30 * 86400,))
             self.db.execute("DELETE FROM codex_delivery WHERE event_id NOT IN (SELECT id FROM codex_events)")
 
     def reset_events(self, since: float) -> list[Reset]:
         return [Reset(*row) for row in self.db.execute(
-            "SELECT * FROM codex_events WHERE source NOT IN ('weekly','5h') "
+            "SELECT * FROM codex_events WHERE source NOT IN ('weekly','5h') AND instr(source, ':')=0 "
             "AND id NOT LIKE 'scheduled:%' AND announced >= ? ORDER BY announced DESC", (since,)
         )]
 
@@ -88,7 +89,8 @@ class Store:
         rows = self.db.execute(
             "SELECT d.target, e.* FROM codex_delivery d JOIN codex_events e ON e.id=d.event_id "
             "JOIN codex_watch w ON w.name='source:' || e.source "
-            "JOIN codex_watch t ON t.name=d.target "
+            "JOIN codex_watch t ON t.name=(CASE WHEN instr(e.source, ':') > 0 "
+            "THEN 'target:' || substr(e.source, 1, instr(e.source, ':')) || d.target ELSE d.target END) "
             "WHERE d.sent IS NULL AND ((e.id LIKE 'scheduled:%' AND e.effective > ?) OR "
             "(e.id NOT LIKE 'scheduled:%' AND e.announced > w.started AND e.announced > t.started)) "
             "ORDER BY e.announced, e.id LIKE 'scheduled:%'", (time.time(),)
@@ -124,17 +126,27 @@ class Store:
             out.setdefault((p, w), []).append(Sample(p, w, l, u, r, ws, ts, multiplier))
         return out
 
-    def queue_due_resets(self, windows: set[str], targets: set[str], now: float):
+    def queue_due_resets(self, windows: set[str], targets: set[str], now: float, *,
+                         provider: str = "codex"):
         events = []
         for window in windows:
-            rows = self.db.execute(
-                "SELECT window, resets_at, MAX(ts) FROM samples WHERE provider='codex' "
-                "AND window LIKE ? AND window != ? GROUP BY window",
-                ("%:" + window, "local-session:" + window),
-            )
-            for key, deadline, observed in rows:
+            source = quota_reset_source(provider, window)
+            if provider == "claude":
+                rows = self.db.execute(
+                    "SELECT window, resets_at, ts, '' FROM samples WHERE provider=? AND window=? "
+                    "ORDER BY ts DESC, rowid DESC LIMIT 1",
+                    (provider, window),
+                )
+            else:
+                rows = self.db.execute(
+                    "SELECT window, resets_at, MAX(ts), '' FROM samples WHERE provider='codex' "
+                    "AND window LIKE ? AND window != ? GROUP BY window",
+                    ("%:" + window, "local-session:" + window),
+                )
+            for key, deadline, observed, label in rows:
                 if deadline and observed < deadline <= now:
-                    events.append(Reset(f"{window}:{key}:{int(deadline)}", deadline, window, "", window, window=window))
+                    events.append(Reset(f"{source}:{key}:{int(deadline)}", deadline, window, "",
+                                        source, window=window, plan=label))
         if events:
             self.record_events(events, targets, now)
 
