@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from astrbot_plugin_ai_usage import agy_collectors as agy, gate, pace, qwen_collectors as qw, qwen_report
 from astrbot_plugin_ai_usage.store import Store
+from astrbot_plugin_ai_usage.codex_reset_collectors import parse_resets, parse_status
 
 
 class CollectorTests(unittest.TestCase):
@@ -226,6 +227,67 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             result = await qw.collect("cli")
         self.assertTrue(result["ok"])
         self.assertEqual(result["plan"]["used_pct"], 100)
+
+    async def test_codex_scheduled_then_confirmed(self):
+        bot = self.bot
+        module = type(bot).__module__
+        source = "codex-resets.com"
+        bot._reset_targets = {"chat"}
+        now = datetime(2026, 12, 26, tzinfo=timezone.utc).timestamp()
+        bot.store.configure_watch({"source:" + source, "chat"}, now)
+        previous = {"reset_type": "regular", "announced_at": "2026-12-25T22:49:48Z",
+                    "source": {"type": "x_post", "url": "https://x.com/example/status/123"}}
+        plan = dict(previous, status="scheduled", scheduled_for="2026-12-27T00:00:00Z")
+        status = parse_status({"data": {"latest_reset": previous, "scheduled_reset": plan}})
+        observed = dict(previous, announced_at="2026-12-27T00:05:00Z",
+                        source=dict(previous["source"], type="observed"))
+        confirmed = parse_status({"data": {"latest_reset": observed, "scheduled_reset": None}})
+        self.assertEqual(confirmed, parse_resets({"data": [observed]}))
+        bot.context = Mock(send_message=AsyncMock(return_value=True))
+        with (
+            patch(f"{module}.MessageChain") as chain,
+            patch(f"{module}.time.time", return_value=now) as clock,
+            patch(f"{module}.fetch_status", new=AsyncMock(side_effect=[status, status, status, confirmed, confirmed])),
+            patch.dict(f"{module}.SOURCES", {source: AsyncMock(side_effect=[
+                [status[0]], [status[0]], [status[0]], confirmed, confirmed,
+            ])}),
+            patch(f"{module}.asyncio.sleep", new=AsyncMock(side_effect=StopAsyncIteration)),
+        ):
+            chain.return_value.message.side_effect = lambda text: text
+            for offset, count in [(0, 1), (60, 1), (86400, 1), (86800, 2), (86900, 2)]:
+                clock.return_value = now + offset
+                with self.assertRaises(StopAsyncIteration):
+                    await bot._reset_loop({source})
+                self.assertEqual(bot.context.send_message.await_count, count)
+        preview, confirmation = [call.args[1] for call in bot.context.send_message.await_args_list]
+        self.assertIn("计划重置预告", preview)
+        self.assertIn("2026-12-27 08:00 UTC+8", preview)
+        self.assertIn("额度已重置", confirmation)
+        self.assertEqual(bot.store.reset_events(now), confirmed)
+        self.assertEqual(len(bot.store.reset_events(0)), 2)
+
+    async def test_codex_pending_plan_cancelled_or_expired(self):
+        db = self.bot.store
+        source = "codex-resets.com"
+        now = time.time()
+        db.configure_watch({"source:" + source, "chat"}, now - 10)
+        plan = {"status": "scheduled", "reset_type": "regular",
+                "announced_at": datetime.fromtimestamp(now - 5, timezone.utc).isoformat(),
+                "scheduled_for": datetime.fromtimestamp(now + 600, timezone.utc).isoformat(),
+                "source": {"type": "x_post", "url": "https://x.com/example/status/456"}}
+        events = parse_status({"data": {"scheduled_reset": plan}})
+        db.record_events(events, {"chat"}, now, status_source=source)
+        self.bot._reset_targets = {"chat"}
+        self.bot.context = Mock(send_message=AsyncMock(return_value=False))
+        await self.bot._push_resets()
+        self.bot.context.send_message.assert_awaited_once()
+        db.record_events(events, {"chat"}, now, status_source=source)
+        self.assertEqual(db.pending_resets(), [("chat", events[0])])
+        with patch("time.time", return_value=now + 601):
+            self.assertEqual(db.pending_resets(), [])
+        db.record_events([], {"chat"}, now, status_source=source)
+        self.assertEqual(db.pending_resets(), [])
+        self.assertEqual(db.reset_events(0), [])
 
     async def test_grouped_access_and_disabled_gate(self):
         self.event.get_platform_name.return_value = "telegram"

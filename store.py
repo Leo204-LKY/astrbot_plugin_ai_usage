@@ -43,18 +43,34 @@ class Store:
             self.db.executemany("INSERT OR IGNORE INTO codex_watch VALUES (?,?)",
                                 [(name, now) for name in names])
 
-    def record_events(self, events: list[Reset], targets: set[str], now: float):
+    def record_events(self, events: list[Reset], targets: set[str], now: float, *, status_source: str = ""):
         starts = dict(self.db.execute("SELECT name, started FROM codex_watch"))
         with self.db:
+            if status_source:
+                # Rebuild only unsent forecasts from the current status, including cancellations.
+                self.db.execute(
+                    "DELETE FROM codex_delivery WHERE sent IS NULL AND event_id IN "
+                    "(SELECT id FROM codex_events WHERE source=? AND id LIKE 'scheduled:%')",
+                    (status_source,),
+                )
             for event in events:
                 if not now - 30 * 86400 <= event.announced <= now:
+                    continue
+                if event.scheduled and (not event.effective or event.effective <= now):
                     continue
                 inserted = self.db.execute(
                     "INSERT OR IGNORE INTO codex_events VALUES (?,?,?,?,?,?,?,?)",
                     (event.key, event.announced, event.kind, event.url, event.source,
                      event.effective, event.window, event.plan),
                 )
-                if inserted.rowcount and event.announced > starts["source:" + event.source]:
+                if event.scheduled:
+                    # An active plan is relevant even to newly subscribed sessions.
+                    self.db.execute("UPDATE codex_events SET effective=? WHERE id=?", (event.effective, event.key))
+                    self.db.executemany(
+                        "INSERT OR IGNORE INTO codex_delivery VALUES (?,?,NULL)",
+                        [(event.key, target) for target in targets],
+                    )
+                elif inserted.rowcount and event.announced > starts["source:" + event.source]:
                     self.db.executemany(
                         "INSERT OR IGNORE INTO codex_delivery VALUES (?,?,NULL)",
                         [(event.key, target) for target in targets if event.announced > starts[target]],
@@ -64,13 +80,18 @@ class Store:
 
     def reset_events(self, since: float) -> list[Reset]:
         return [Reset(*row) for row in self.db.execute(
-            "SELECT * FROM codex_events WHERE source NOT IN ('weekly','5h') AND announced >= ? ORDER BY announced DESC", (since,)
+            "SELECT * FROM codex_events WHERE source NOT IN ('weekly','5h') "
+            "AND id NOT LIKE 'scheduled:%' AND announced >= ? ORDER BY announced DESC", (since,)
         )]
 
     def pending_resets(self):
         rows = self.db.execute(
             "SELECT d.target, e.* FROM codex_delivery d JOIN codex_events e ON e.id=d.event_id "
-            "JOIN codex_watch w ON w.name='source:' || e.source WHERE d.sent IS NULL ORDER BY e.announced"
+            "JOIN codex_watch w ON w.name='source:' || e.source "
+            "JOIN codex_watch t ON t.name=d.target "
+            "WHERE d.sent IS NULL AND ((e.id LIKE 'scheduled:%' AND e.effective > ?) OR "
+            "(e.id NOT LIKE 'scheduled:%' AND e.announced > w.started AND e.announced > t.started)) "
+            "ORDER BY e.announced, e.id LIKE 'scheduled:%'", (time.time(),)
         )
         return [(target, Reset(*row)) for target, *row in rows]
 

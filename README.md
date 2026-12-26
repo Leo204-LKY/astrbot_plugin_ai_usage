@@ -125,12 +125,13 @@
 
 #### Codex 重置公告（可选）
 
-开启 `codex_enable` 和 `codex_reset_monitor`（默认关闭），保存后重载插件。插件每隔 `codex_reset_interval_minutes` 分钟（默认 10，最低 1）读取 [Codex Resets 公开接口](https://codex-resets.com/api/v1/resets) 最新一页，只收录带 X 原帖的 regular（常规）和 banked（可累积）公告。请求不携带账号凭据，独立于 `codex_auto_collect`。在 `codex_reset_sources` 每行填写一个来源，目前只支持默认的 `codex-resets.com`，清空后停止轮询。
+开启 `codex_enable` 和 `codex_reset_monitor`（默认关闭），保存后重载插件。插件每隔 `codex_reset_interval_minutes` 分钟（默认 10，最低 1）读取 [Codex Resets 状态](https://codex-resets.com/api/v1/status) 和[重置历史](https://codex-resets.com/api/v1/resets)最新一页，收录带 X 原帖链接的常规和可累积重置（含平台观测记录）。请求不携带账号凭据，独立于 `codex_auto_collect`。在 `codex_reset_sources` 每行填写一个来源，目前只支持默认的 `codex-resets.com`，清空后停止轮询。
 
 - **图表**：开启 `codex_reset_chart`（默认关闭）后，`/codex` 在周和 5 小时面板仅为已确认的提前重置添加「上周期 xx% · 重置」标签。原定到期前用量须下降超过 5 个百分点，且公告时间落在相邻两次采样之间或前后 1 小时内。正常到期、套餐倍率切换或只有公告时不标记。文字摘要显示采样窗口内最近一条公告及原帖。时间按插件时区显示。公告无法确认个人额度是否恢复，周期和预测仍由账号采样计算。
 - **推送**：开启 `codex_reset_push`（默认关闭），在 `codex_reset_targets` 每行填写一个完整的 [AstrBot 会话标识 unified_msg_origin](https://docs.astrbot.app/en/dev/star/guides/send-message.html)，例如 `aiocqhttp:GroupMessage:123456789`，请使用实际平台实例和会话值。留空不发。接收会话由管理员指定，命令白名单限制查询者，群内所有成员均可看到公开公告。提醒按通用设置中的时区显示发布时间和生效时间，自动隐藏缺失的适用范围、生效时间等字段。发送 `/codex 刷新` 可核实个人额度。
+- **计划重置预告**：开启上述推送后，首次轮询也会推送仍有效的计划，显示预计最晚时间和原帖。数据源记录新的实际重置后再推送确认。仅到达预计时间或预告消失不会触发确认。预告和确认分别去重，预告不参与图卡标记或周期计算。
 - **到点提醒**：开启监控和主动推送后，按需开启 `codex_weekly_reset_push` 和 `codex_5h_reset_push`（默认关闭）。按各在线账号最新采样记录的周额度和 5 小时截止时间，每 10 秒检查一次，到点向配置的群或私聊各提醒一次。建议开启后台采集以获取后续周期。清空公告来源可只收到到点提醒。平台公告独立推送。
-- **历史与重试**：只开监控可积累历史。首次启用来源或会话时跳过启用前的推送。按原帖和会话记录发送结果，重启后继续，失败会话下轮重试。关闭监控停止推送，已保存公告仍可展示。监控运行时清理超过 30 天的记录。来源不可用时继续读取本地记录。
+- **历史与重试**：只开监控可积累历史。首次启用来源或会话时跳过启用前已发生的重置。按原帖和会话记录发送结果，重启后继续，失败会话下轮重试。关闭监控停止推送，已保存公告仍可展示。监控运行时清理超过 30 天的记录。来源不可用时继续读取本地记录。
 
 扩展来源时，在 `codex_reset_collectors.py` 的 `SOURCES` 注册异步采集函数，返回 `list[Reset]`，转载同一原帖需使用相同的事件键（如 `x:原帖数字ID`）。
 

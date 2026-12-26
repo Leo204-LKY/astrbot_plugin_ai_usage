@@ -328,7 +328,7 @@
         "description": "主动推送重置提醒",
         "type": "bool",
         "default": false,
-        "hint": "需开启监控并填写接收会话，推送新公告，可选每周重置提醒"
+        "hint": "需开启监控并填写接收会话，推送计划重置预告和实际重置确认，可选每周及 5 小时到点提醒"
       },
       "codex_weekly_reset_push": {
         "description": "每周额度重置提醒",

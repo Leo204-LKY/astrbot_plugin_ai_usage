@@ -1,4 +1,4 @@
-"""Public Codex announcements. Source adapters return confirmed posts newest first."""
+"""Public Codex announcements. Confirmed resets and scheduled notices are distinct events."""
 from __future__ import annotations
 
 import re
@@ -31,6 +31,10 @@ class Reset:
     plan: str = ""
 
     @property
+    def scheduled(self) -> bool:
+        return self.key.startswith("scheduled:")
+
+    @property
     def scope(self) -> str:
         return " · ".join(filter(None, (self.plan, self.window)))
 
@@ -46,11 +50,15 @@ class Reset:
         if self.source in ("weekly", "5h"):
             label = "每周" if self.source == "weekly" else "5 小时"
             return f"🔄 Codex {label}额度已重置\n重置：{_format_time(self.announced, tz)}"
+        title = "📅 Codex 计划重置预告" if self.scheduled else "🔄 Codex 额度已重置"
         lines = [
-            " · ".join(filter(None, ("🔄 Codex 额度已重置", self.kind_label))),
+            f"{title} · {self.kind_label}",
             f"发布：{_format_time(self.announced, tz)}",
         ]
-        if self.effective is not None and self.effective != self.announced:
+        if self.scheduled:
+            lines.append(f"预计最晚：{_format_time(self.effective, tz)}")
+            lines.append("实际重置后将另行通知。")
+        elif self.effective is not None and self.effective != self.announced:
             lines.append(f"生效：{_format_time(self.effective, tz)}")
         if self.scope:
             lines.append(f"适用范围：{self.scope}")
@@ -62,31 +70,72 @@ class Reset:
         return "\n".join(lines)
 
 
+def _timestamp(value: str) -> float:
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("Missing reset timezone")
+    return stamp.timestamp()
+
+
+def _parse_event(row: dict, *, scheduled: bool = False) -> Reset | None:
+    source = row["source"]
+    if row["reset_type"] not in ("regular", "banked"):
+        return None
+    match = re.fullmatch(r"https://(?:x|twitter)\.com/\w+/status/([0-9]+)", source.get("url") or "")
+    if not match:
+        return None
+    announced = _timestamp(row["announced_at"])
+    key = "x:" + match[1]
+    effective = None
+    if scheduled:
+        if source["type"] != "x_post" or row["status"] != "scheduled":
+            return None
+        effective = _timestamp(row["scheduled_for"])
+        if effective <= announced:
+            raise ValueError("Invalid scheduled reset time")
+        key = "scheduled:" + key
+    elif source["type"] == "observed":
+        # A reset observed later can link back to the original announcement.
+        key = "observed:" + key
+    elif source["type"] != "x_post" or row.get("status") == "scheduled":
+        return None
+    return Reset(key, announced, row["reset_type"], source["url"], "codex-resets.com", effective)
+
+
 def parse_resets(payload: dict) -> list[Reset]:
-    events = []
-    for row in payload["data"]:
-        source = row["source"]
-        if source["type"] != "x_post" or row["reset_type"] not in ("regular", "banked"):
-            continue
-        match = re.fullmatch(r"https://(?:x|twitter)\.com/\w+/status/([0-9]+)", source["url"])
-        if not match:
-            continue
-        stamp = datetime.fromisoformat(row["announced_at"].replace("Z", "+00:00"))
-        if stamp.tzinfo is None:
-            raise ValueError("Missing announcement timezone")
-        events.append(Reset("x:" + match[1], stamp.timestamp(), row["reset_type"],
-                            source["url"], "codex-resets.com"))
+    events = [event for row in payload["data"] if (event := _parse_event(row))]
     if not events:
         raise ValueError("No recognized reset posts")
     return events
 
 
-async def fetch_resets() -> list[Reset]:
+def parse_status(payload: dict) -> list[Reset]:
+    data = payload["data"]
+    events = []
+    if data.get("latest_reset"):
+        latest = _parse_event(data["latest_reset"])
+        if latest:
+            events.append(latest)
+    if data["scheduled_reset"]:
+        plan = _parse_event(data["scheduled_reset"], scheduled=True)
+        if plan:
+            events.append(plan)
+    return events
+
+
+async def _fetch(endpoint: str) -> dict:
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-        async with session.get("https://codex-resets.com/api/v1/resets") as response:
+        async with session.get(f"https://codex-resets.com/api/v1/{endpoint}") as response:
             response.raise_for_status()
-            return parse_resets(await response.json())
+            return await response.json()
 
 
-# Adapters must share canonical post keys for cross-source deduplication.
+async def fetch_resets() -> list[Reset]:
+    return parse_resets(await _fetch("resets"))
+
+
+async def fetch_status() -> list[Reset]:
+    return parse_status(await _fetch("status"))
+
+
 SOURCES = {"codex-resets.com": fetch_resets}

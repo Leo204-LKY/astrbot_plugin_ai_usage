@@ -20,7 +20,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from . import agy_collectors, agy_report, claude_collectors, claude_report, codex_report, qwen_collectors, qwen_report
 from .codex_collectors import CACHE_SECONDS, CodexCollector, CodexSnapshot
-from .codex_reset_collectors import SOURCES
+from .codex_reset_collectors import SOURCES, fetch_status
 from .gate import check_permission
 from .quota import QuotaMultipliers
 from .store import Store
@@ -539,6 +539,12 @@ class UsagePlugin(Star):
             if poll:
                 next_poll = time.monotonic() + interval * 60
             for name in sorted(sources) if poll else ():
+                if name == "codex-resets.com":
+                    try:
+                        status = await fetch_status()
+                        self.store.record_events(status, self._reset_targets, time.time(), status_source=name)
+                    except Exception as exc:
+                        logger.warning(f"[codex] 重置预告采集失败 {name}: {type(exc).__name__}")
                 try:
                     events = await SOURCES[name]()
                     self.store.record_events(events, self._reset_targets, time.time())
