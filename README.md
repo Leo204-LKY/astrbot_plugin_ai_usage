@@ -85,6 +85,10 @@
    - `keep_raw_log`：`true`（是否按天保存原始采集日志到 `raw/`）
    - `raw_log_days`：`30`（原始日志保留天数）
 
+**额度重置提醒（可选）**：启用 Antigravity 后，可分别开启 `agy_5h_reset_push` 和 `agy_weekly_reset_push`，两项默认关闭。在 `agy_reset_targets` 每行填写一个群聊或私聊的完整 [AstrBot 会话标识 unified_msg_origin](https://docs.astrbot.app/en/dev/star/guides/send-message.html)，保存后重载插件。
+
+提醒使用 `agy` JSON 中 Gemini 和 Claude+GPT 明确的额度桶 ID、窗口及绝对重置时间。每个额度桶到点向每个会话提醒一次。同一窗口同时到期的额度合成一条，时间跟随通用设置。若配置了 `agy_weekly_account`，两个提醒窗口都用该别名区分账户，切换登录账户时请一并更新别名。
+
 #### Claude Code（`claude` 分组）
 
 1. 在本机完成 Claude Code 登录，确认凭据文件存在（默认 `~/.claude/.credentials.json`）。

@@ -8,7 +8,9 @@ from datetime import datetime
 import aiohttp
 
 
-def quota_reset_source(provider: str, window: str) -> str:
+def quota_reset_source(provider: str, window: str, account: str = "") -> str:
+    if provider == "antigravity":
+        return f"{provider}:{window}:{account}"
     return f"{provider}:{window}" if provider != "codex" else window
 
 
@@ -51,6 +53,10 @@ class Reset:
         return " · ".join(filter(None, parts)) + (f"\n{self.url}" if self.url else "")
 
     def notification(self, tz) -> str:
+        if self.source.startswith("antigravity:"):
+            label = "每周" if self.window == "weekly" else "5 小时"
+            return (f"🔄 Antigravity · {label}额度已到重置时间\n"
+                    f"{self.plan} · {_format_time(self.announced, tz)}")
         if self.source in ("claude:weekly", "claude:5h"):
             label = "7 天" if self.window == "weekly" else "5 小时"
             return f"🔄 Claude Code · {label}额度已到重置时间\n{_format_time(self.announced, tz)}"

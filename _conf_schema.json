@@ -118,6 +118,24 @@
         "default": 30,
         "hint": "超过该天数的历史采样点会自动清理"
       },
+      "agy_5h_reset_push": {
+        "description": "5 小时额度重置提醒",
+        "type": "bool",
+        "default": false,
+        "hint": "按 agy 返回的 Gemini 和 Claude+GPT 5 小时额度重置时间提醒"
+      },
+      "agy_weekly_reset_push": {
+        "description": "每周额度重置提醒",
+        "type": "bool",
+        "default": false,
+        "hint": "按 agy 返回的 Gemini 和 Claude+GPT 每周额度重置时间提醒"
+      },
+      "agy_reset_targets": {
+        "description": "重置提醒接收会话",
+        "type": "list",
+        "default": [],
+        "hint": "每行一个群聊或私聊的 AstrBot unified_msg_origin，留空不发送"
+      },
       "keep_raw_log": {
         "description": "保存原始采集日志",
         "type": "bool",

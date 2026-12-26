@@ -98,9 +98,13 @@ class Store:
         return [(target, Reset(*row)) for target, *row in rows]
 
     def mark_sent(self, key: str, target: str):
+        self.mark_resets_sent([key], target)
+
+    def mark_resets_sent(self, keys: list[str], target: str):
+        sent = time.time()
         with self.db:
-            self.db.execute("UPDATE codex_delivery SET sent=? WHERE event_id=? AND target=?",
-                            (time.time(), key, target))
+            self.db.executemany("UPDATE codex_delivery SET sent=? WHERE event_id=? AND target=?",
+                                [(sent, key, target) for key in keys])
 
     def add(self, samples: list[Sample]):
         self.db.executemany(
@@ -127,15 +131,21 @@ class Store:
         return out
 
     def queue_due_resets(self, windows: set[str], targets: set[str], now: float, *,
-                         provider: str = "codex"):
+                         provider: str = "codex", account: str = ""):
         events = []
         for window in windows:
-            source = quota_reset_source(provider, window)
+            source = quota_reset_source(provider, window, account)
             if provider == "claude":
                 rows = self.db.execute(
                     "SELECT window, resets_at, ts, '' FROM samples WHERE provider=? AND window=? "
                     "ORDER BY ts DESC, rowid DESC LIMIT 1",
                     (provider, window),
+                )
+            elif provider == "antigravity":
+                rows = self.db.execute(
+                    "SELECT window, resets_at, MAX(ts), label FROM samples "
+                    "WHERE provider='antigravity-reset' AND window LIKE ? GROUP BY window",
+                    (f"{window}:{account}:%",),
                 )
             else:
                 rows = self.db.execute(

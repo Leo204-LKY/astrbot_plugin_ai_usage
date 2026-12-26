@@ -20,7 +20,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from . import agy_collectors, agy_report, claude_collectors, claude_report, codex_report, qwen_collectors, qwen_report
 from .codex_collectors import CACHE_SECONDS, CodexCollector, CodexSnapshot
-from .codex_reset_collectors import SOURCES, fetch_status, quota_reset_source
+from .codex_reset_collectors import SOURCES, Reset, fetch_status, quota_reset_source
 from .gate import check_permission
 from .quota import QuotaMultipliers
 from .store import Store
@@ -103,6 +103,7 @@ class UsagePlugin(Star):
         watches = {"source:" + name for name in sources | self._reset_windows}
         for provider, prefix, enable_key, supported_windows in (
             ("claude", "claude", "enable_claude", ("weekly", "5h")),
+            ("antigravity", "agy", "agy_enable", ("weekly", "5h")),
         ):
             if not self._cfg(provider, enable_key, False):
                 continue
@@ -112,7 +113,7 @@ class UsagePlugin(Star):
             if targets and windows:
                 self._quota_reset_routes[provider] = (windows, targets)
                 watches.update(f"target:{provider}:{target}" for target in targets)
-                watches.update("source:" + quota_reset_source(provider, window)
+                watches.update("source:" + quota_reset_source(provider, window, self._agy_weekly_suffix)
                                for window in windows)
         self.store.configure_watch(watches | self._reset_targets, time.time())
         if sources or self._reset_windows or self._quota_reset_routes:
@@ -391,14 +392,20 @@ class UsagePlugin(Star):
     # ------------------------------------------------------------ Antigravity /agy 与 Claude Code /claude
 
     async def _collect_agy(self) -> list[agy_collectors.Sample]:
+        reminders = {} if "antigravity" in self._quota_reset_routes else None
         samples = await agy_collectors.collect_antigravity(
             self._cfg("antigravity", "agy_command", "agy -p /usage --output-format json"),
             float(self._cfg("antigravity", "agy_timeout", 90) or 90),
             str(self.data_dir),
             raw_log_dir=str(self.data_dir / "raw") if bool(self._cfg("antigravity", "keep_raw_log", True)) else None,
             raw_log_days=int(self._cfg("antigravity", "raw_log_days", 30) or 30),
+            reminder_samples=reminders, account=self._agy_weekly_suffix,
         )
-        return self._agy_weekly_samples(samples) if self._agy_weekly_suffix else samples
+        if self._agy_weekly_suffix:
+            samples = self._agy_weekly_samples(samples)
+        if reminders:
+            samples.extend(reminders.values())
+        return samples
 
     async def _collect_claude(self) -> list[agy_collectors.Sample]:
         default = "~/.claude/.credentials.json"
@@ -418,7 +425,7 @@ class UsagePlugin(Star):
                     # 到期后首次采集可能已经返回新周期，先保留刚到期的提醒。
                     windows, targets = self._quota_reset_routes[provider]
                     self.store.queue_due_resets(
-                        windows, targets, time.time(), provider=provider
+                        windows, targets, time.time(), provider=provider, account=self._agy_weekly_suffix
                     )
                 self.store.add(samples)
                 if is_agy:
@@ -439,7 +446,7 @@ class UsagePlugin(Star):
                 logger.warning(f"[{command}] 采集失败: {type(e).__name__}")
             self.store.prune(
                 float(self._cfg(provider, f"{command}_retention_days", 30) or 30),
-                providers=(provider,),
+                providers=(provider, "antigravity-reset") if is_agy else (provider,),
             )
 
     def _agy_weekly_samples(self, samples: list[agy_collectors.Sample]) -> list[agy_collectors.Sample]:
@@ -580,7 +587,7 @@ class UsagePlugin(Star):
                 self.store.queue_due_resets(self._reset_windows, self._reset_targets, now)
                 for provider, (windows, targets) in self._quota_reset_routes.items():
                     self.store.queue_due_resets(
-                        windows, targets, now, provider=provider
+                        windows, targets, now, provider=provider, account=self._agy_weekly_suffix
                     )
                 await self._push_resets()
             except Exception as exc:
@@ -593,17 +600,23 @@ class UsagePlugin(Star):
 
     async def _deliver_resets(self):
         tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
+        deliveries: dict[tuple, list[Reset]] = {}
         for target, event in self.store.pending_resets():
             provider, scoped, _ = event.source.partition(":")
             targets = self._quota_reset_routes.get(provider, (set(), set()))[1] if scoped else self._reset_targets
-            if target not in targets:
-                continue
+            if target in targets:
+                key = (target, event.source, event.announced) if provider == "antigravity" else (target, event.key)
+                deliveries.setdefault(key, []).append(event)
+        for (target, *_), events in deliveries.items():
+            event = events[0]
+            if event.source.startswith("antigravity:"):
+                event = replace(event, plan="、".join(sorted({item.plan for item in events})))
             try:
                 text = event.notification(tz)
                 sent = await asyncio.wait_for(self.context.send_message(target, MessageChain().message(text)), 30)
                 if sent is False:
                     raise RuntimeError("Delivery failed")
-                self.store.mark_sent(event.key, target)
+                self.store.mark_resets_sent([item.key for item in events], target)
             except Exception as exc:
                 logger.warning(f"[usage] 重置提醒发送失败，将重试: {type(exc).__name__}")
 

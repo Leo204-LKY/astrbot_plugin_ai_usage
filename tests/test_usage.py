@@ -289,6 +289,60 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.pending_resets(), [])
         self.assertEqual(db.reset_events(0), [])
 
+    async def test_antigravity_reset_buckets(self):
+        plugin = type(self.bot)
+        target = "aiocqhttp:GroupMessage:42"
+        now = int(time.time())
+        with (
+            patch(f"{plugin.__module__}.get_astrbot_data_path", return_value=self.root / "agy-reset"),
+            patch(f"{plugin.__module__}.time.time", return_value=now - 120),
+            patch.object(plugin, "_quota_loop", new_callable=AsyncMock),
+            patch.object(plugin, "_reset_loop", new_callable=AsyncMock),
+        ):
+            bot = plugin(None, {"antigravity": {
+                "agy_enable": True, "agy_weekly_reset_push": True, "agy_reset_targets": [target],
+                "agy_weekly_account": "personal", "keep_raw_log": False,
+            }})
+        self.addCleanup(bot.store.db.close)
+        self.addAsyncCleanup(bot.terminate)
+
+        def bucket(identifier, deadline, window="weekly"):
+            return {"id": identifier, "reset_time": deadline, "window": window, "remaining_fraction": 0.6}
+
+        payload = json.dumps({"command": {"data": {"groups": [
+            {"name": "Gemini", "buckets": [
+                bucket("shared", now - 60), bucket("separate", now - 30),
+                bucket("short", now - 50, "5h"), bucket("relative", "2h"),
+            ]},
+            {"name": "Claude+GPT", "buckets": [bucket("shared", now - 60)]},
+        ]}}})
+        with (
+            patch.object(agy, "run_agy", new=AsyncMock(return_value=payload)),
+            patch(f"{plugin.__module__}.time.time", return_value=now - 100),
+        ):
+            await bot._collect_quota("antigravity", "agy")
+
+        chart = bot._agy_series()
+        self.assertEqual(len(chart), 3)
+        self.assertFalse(any(provider == "antigravity-reset" for provider, _ in chart))
+        bot.store.queue_due_resets({"weekly"}, {target}, now, provider="antigravity", account=bot._agy_weekly_suffix)
+        self.assertEqual(len(bot.store.pending_resets()), 3)
+        self.assertEqual(bot.store.reset_events(0), [])
+
+        bot.context = Mock(send_message=AsyncMock(return_value=True))
+        with patch(f"{plugin.__module__}.MessageChain") as chain:
+            chain.return_value.message.side_effect = lambda text: text
+            await bot._push_resets()
+            bot.store.queue_due_resets({"weekly"}, {target}, now, provider="antigravity",
+                                       account=bot._agy_weekly_suffix)
+            await bot._push_resets()
+        combined, separate = [call.args for call in bot.context.send_message.await_args_list]
+        self.assertEqual((combined[0], separate[0]), (target, target))
+        self.assertIn("Claude+GPT、Gemini", combined[1])
+        self.assertIn("Antigravity · 每周额度", separate[1])
+        self.assertIn("Gemini", separate[1])
+        self.assertNotIn("Claude+GPT", separate[1])
+
     async def test_claude_reset_delivery(self):
         plugin = type(self.bot)
         group = "aiocqhttp:GroupMessage:42"

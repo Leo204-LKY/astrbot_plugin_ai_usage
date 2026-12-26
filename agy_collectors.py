@@ -69,7 +69,7 @@ def parse_duration(text: str) -> float | None:
     return total if hit and math.isfinite(total) else None
 
 
-def parse_time(v, now: float | None = None) -> float | None:
+def parse_time(v, now: float | None = None, *, absolute_only: bool = False) -> float | None:
     """数字(秒/毫秒)、ISO 字符串或 'resets in 3h' 这类相对描述 -> epoch 秒。"""
     now = time.time() if now is None else now
     if v is None or v == "":
@@ -85,9 +85,11 @@ def parse_time(v, now: float | None = None) -> float | None:
     if re.fullmatch(r"\d+(\.\d+)?", s):
         return parse_time(float(s), now)
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+        stamp = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return stamp.timestamp() if stamp.tzinfo is not None or not absolute_only else None
     except (ValueError, OverflowError, OSError):
-        pass
+        if absolute_only:
+            return None
     d = parse_duration(s)
     return now + d if d is not None else None
 
@@ -259,7 +261,8 @@ async def run_agy(cmd: str, timeout: float = 90, cwd: str | None = None) -> str:
     return text
 
 
-def parse_agy_command_data(obj, now: float | None = None) -> list[Sample]:
+def parse_agy_command_data(obj, now: float | None = None, *, reminder_samples: dict[str, Sample] | None = None,
+                           account: str = "") -> list[Sample]:
     """agy 1.5+ 的 `agy -p /usage --output-format json`：
     command.data.groups[].buckets[] = {id, name, window: "5h"|"weekly", remaining_fraction, reset_time}"""
     now = time.time() if now is None else now
@@ -281,6 +284,15 @@ def parse_agy_command_data(obj, now: float | None = None) -> list[Sample]:
                 continue
             resets_at = parse_time(b.get("reset_time"), now)
             win = str(b.get("window") or "").lower()
+            bucket_id = b.get("id")
+            if (reminder_samples is not None and win in WIN_NAMES and gkey in ("gemini", "claude-gpt")
+                    and isinstance(bucket_id, str) and bucket_id.strip()):
+                group_id = str(g.get("id") or g.get("name") or gkey)
+                bucket = json.dumps([group_id, bucket_id], ensure_ascii=False)
+                key = f"{win}:{account}:{bucket}"
+                deadline = parse_time(b.get("reset_time"), now, absolute_only=True)
+                reminder_samples[key] = Sample("antigravity-reset", key, gname, 0, deadline,
+                                               H5 if win == "5h" else WEEK, now)
             if win not in ("5h", "weekly"):
                 win, _ = _window_kind(f"{b.get('id', '')} {b.get('name', '')}", resets_at, now)
             wsec = H5 if win == "5h" else WEEK
@@ -291,7 +303,8 @@ def parse_agy_command_data(obj, now: float | None = None) -> list[Sample]:
     return list(out.values())
 
 
-def parse_agy_output(text: str, now: float | None = None) -> list[Sample]:
+def parse_agy_output(text: str, now: float | None = None, *, reminder_samples: dict[str, Sample] | None = None,
+                     account: str = "") -> list[Sample]:
     text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text or "")
     try:
         objs = [json.loads(text)]
@@ -306,7 +319,7 @@ def parse_agy_output(text: str, now: float | None = None) -> list[Sample]:
     # 流式输出可能分批推送窗口。同一窗口以最后一帧为准。
     latest = {}
     for obj in objs:
-        for sample in parse_agy_command_data(obj, now):
+        for sample in parse_agy_command_data(obj, now, reminder_samples=reminder_samples, account=account):
             latest[sample.window] = sample
     if latest:
         return list(latest.values())
@@ -355,7 +368,8 @@ def _drop_expired_reset(samples: list[Sample], now: float) -> list[Sample]:
 
 
 async def collect_antigravity(cmd: str, timeout: float = 90, cwd: str | None = None,
-                              raw_log_dir: str | None = None, raw_log_days: float = 30) -> list[Sample]:
+                              raw_log_dir: str | None = None, raw_log_days: float = 30, *,
+                              reminder_samples: dict[str, Sample] | None = None, account: str = "") -> list[Sample]:
     raw = await run_agy(cmd, timeout, cwd)
     now = time.time()
     if raw_log_dir:
@@ -363,7 +377,9 @@ async def collect_antigravity(cmd: str, timeout: float = 90, cwd: str | None = N
             save_raw_log(raw_log_dir, raw, now, raw_log_days)
         except OSError:
             pass  # 日志写失败不影响采集
-    samples = _drop_expired_reset(parse_agy_output(raw, now), now)
+    samples = _drop_expired_reset(
+        parse_agy_output(raw, now, reminder_samples=reminder_samples, account=account), now
+    )
     if not samples:
         raise PublicError("agy 输出中没有找到额度数据")
     return samples
