@@ -1,70 +1,194 @@
-# astrbot_plugin_ai_usage（AI 额度监控）
+# AI 额度监控
 
-定时采集并查询多平台 AI 剩余额度，发送指令即可回复精简文字摘要与手机竖屏可视化趋势图卡。
+向 AstrBot 发送指令，查询**剩余额度和下次重置时间**，也可以在群聊或私聊接收**重置提醒**。通过**用量趋势图**对比本期和上期的消耗，查看预计耗尽时间。
 
-- **当前版本**：`v1.2.2`
-- 从旧版升级前请先看[备份与迁移](#upgrade)。
-- **AstrBot 版本要求**：`>= 4.9.2`
-- **支持平台**：Antigravity（Gemini / Claude+GPT）、Claude Code、千问 Token Plan、Codex
+支持 Codex、Claude Code、千问 Token Plan 和 Antigravity。只想接收 [Codex Resets 重置预告和确认](#codex-resets)时，无需配置 Codex 账号。
 
----
+**[AstrBot Cloud 插件页](https://cloud.astrbot.app/plugin/Leo204-LKY/astrbot_plugin_ai_usage)** · 当前版本 `v1.2.2` · 需要 AstrBot `>= 4.9.2` · [更新日志](CHANGELOG.md)
 
-## 核心特性
+> **从 `v1.2.2` 或更早版本升级到 `v1.3.0` 时，请先[备份](#upgrade)。** 插件会在首次加载时自动迁移配置。全新安装可直接开始。
 
-- **按需记录和提醒**：支持只查不存、只收提醒、定时记录和单独订阅 Codex 公开公告。
-- **多平台统一监控**：一站式覆盖 Antigravity、Claude Code、千问 Token Plan 与 Codex，统一由 SQLite 采样库与绘图引擎驱动。
-- **7:3 混合预测与逆向结算平滑**：
-  - 多日周期（周/月）采用 **70% 周期累计均速 + 30% 近期窗口速率（周额度默认 24 小时，月度至少取本周期的 15%）** 混合估算耗尽时间，并具备冷启动保护（多日周期前 6 小时、短窗口前 10 分钟不输出激进预测），有效抑制开局尖峰抖动。
-  - 引入单周期**逆向结算平滑（`suffix_min`）**，在分析与绘图时自动抹平服务端预扣后退回造成的周期内回落尖峰，同时不修改数据库原始记录、不跨越周期重置边界。
-- **上周期参考曲线与提前重置识别**：将上一有效周期的消耗轨迹按相对时间偏移对齐至当前周期 X 轴作为淡色参考虚线，并自动识别空闲周期与上周期提前重置（末端空心圆点标记）。
-- **AI 品牌标题图标与精简图文模式**：内置 Gemini、Claude、Qwen、OpenAI 品牌图标用于图卡标题栏；成功发送图卡时自动搭配精简文字摘要，关闭出图或出图失败时自动回退完整纯文本报告。
-- **周期感知 SQLite 存储保留**：所有平台共用 `usage.db` 并按 `provider` 独立隔离与清理；清理时保护活动周期与最近一个有效上周期，确保参考曲线不断档。
-- **6 分组 WebUI 配置与按需启用**：配置划分为 `general`、`access`、`antigravity`、`claude`、`qwen`、`codex` 6 大分组；4 个平台模块默认全部关闭，未启用模块被触发时仅首次提醒、后续静默忽略。
-- **统一插件内权限与防误触**：内置 `inherit` / `custom` / `off` 三种本地权限模式与指令前缀校验，不依赖任何第三方插件。
+[安装插件](#install) · [首次查询](#start) · **[Docker 配置](#docker)** · [常见问题](#troubleshooting) · [记录与提醒](#modes) · [查询权限](#access) · [图表说明](#charts)
 
----
+<a id="install"></a>
+## 从插件市场安装
+
+1. 在 AstrBot WebUI 打开 **插件 → 插件市场**，搜索 **AI 额度监控** 或 `astrbot_plugin_ai_usage`。
+2. 确认作者为 **LKY**，点击「安装」。
+3. 打开 **插件 → 已安装**，确认插件已启用且加载成功，然后按需配置一条指令，完成[首次查询](#start)。
+
+[AstrBot v4.30.0 及以上版本的 WebUI](https://docs.astrbot.app/dev/plugin-market/2026-11-25.html) 也支持从 [AstrBot Cloud 插件页](https://cloud.astrbot.app/plugin/Leo204-LKY/astrbot_plugin_ai_usage)发起安装。点击「安装到 AstrBot」，按提示前往自己的 WebUI 确认安装。
+
+<details>
+<summary>其他安装方式（仓库链接、ZIP 或手动安装）</summary>
+
+在 WebUI 的「已安装」页面点击「安装插件（+）」，任选一种方式安装。
+
+- 选择「从链接安装」，填入 GitHub 仓库地址 `https://github.com/Leo204-LKY/astrbot_plugin_ai_usage`。
+- 选择「从文件安装」，上传插件 ZIP 压缩包。
+
+手动安装时，将插件文件放入 `data/plugins/astrbot_plugin_ai_usage/`，重启 AstrBot 或重载插件。
+
+</details>
 
 ## 指令一览
 
-| 指令 | 别名 | 强制刷新参数 | 说明 |
+| 聊天指令 | 别名 | 可以查什么 | Docker 配置 |
 |---|---|---|---|
-| `/agy` | — | `刷新` / `refresh` / `reload` | 查询 Antigravity（Gemini / Claude+GPT）5 小时与每周额度及趋势图 |
-| `/claude` | — | `刷新` / `refresh` / `reload` | 查询 Claude Code 的 5 小时、每周及模型专项额度，有每周采样时附带趋势曲线 |
-| `/qwen` | `/qw`、`/qwen额度` | `/qwen 刷新`（或 `refresh` / `reload`） | 查询千问 Token Plan 额度、参考模型预估可用 Token 与月度消耗曲线；带刷新参数时跳过缓存强制重查 |
-| `/codex` | `/cx`、`/codex额度` | `/codex 刷新`（或 `refresh` / `reload`） | 查询 Codex 5 小时 / 每周额度与生图窗口，绘制每周消耗趋势图；优先在线接口，不可用时自动回退本地 `~/.codex/sessions` 日志 |
+| `/agy` | — | Antigravity 的 Gemini、Claude+GPT 5 小时和每周额度 | [安装并登录 agy](#docker-agy) |
+| `/claude` | — | Claude Code 5 小时、每周和模型专项额度 | [挂载凭据文件](#docker-files) |
+| `/qwen` | `/qw`、`/qwen额度` | 千问 Token Plan 余额、预估可用 Token 和月度消耗 | [安装并登录 qianwen](#docker-qwen) |
+| `/codex` | `/cx`、`/codex额度` | Codex 5 小时和每周额度，有生图快照时还会显示生图窗口 | [挂载在线认证目录或离线会话](#docker-files) |
 
-> 说明：开启 `require_command_prefix`（默认开启）时，需携带 `/`、`／`、`!` 前缀或通过 `@` / 引用触发指令。
+四条指令都支持在指令后加空格和 `刷新`、`refresh` 或 `reload` 来跳过查询缓存，例如 `/qwen 刷新`。
 
----
+<a id="start"></a>
+## 首次查询
 
-## 图表阅读说明
+**四个平台默认关闭**，只需配置要查询的平台。AstrBot 会自动安装 [Python 依赖](requirements.txt)。`/agy` 和 `/qwen` 还需单独安装并登录对应的 CLI。
 
-图卡采用深色手机竖屏排版，各视觉元素含义如下：
+1. 使用 Docker 时，按 [Docker 配置指南](#docker)挂载凭据或在容器内登录 CLI。直接部署时，用运行 AstrBot 的系统用户按[平台配置表](#providers)准备账号。
+2. 进入 WebUI 的 **插件 → 已安装 → AI 额度监控 → 配置**，找到对应平台，打开「启用额度监控」，保持「指令查询」开启。
+3. 「记录模式」默认为「定时记录」。只查余额时选「不保存历史」，保持提醒和公开公告关闭，无需填写接收会话。
+4. **保存并重载插件后**，用 AstrBot 管理员账号私聊机器人，发送对应指令，例如 `/codex 刷新`。收到该平台的额度摘要即表示查询成功。
 
-- **左轴（0–100%）**：实色阶梯折线为当前周期实际已用比例（经周期内逆向结算平滑）；白色实线为当前已过时间的理论匀速已用线，白色淡虚线为后续至重置点的理论参考线。
-- **红 / 绿节奏填充**：实际曲线高于理论线时呈**红色填充**（消耗超前，可能提前耗尽）；低于理论线时呈**绿色填充**（节奏健康，仍有余量）。
-- **预测虚线与红色 `X`**：自当前时刻按 7:3 混合速率（短窗口为窗口均速）向外延伸的虚线；若预计在重置前达到 100%，将在曲线顶端以**红色 `X`** 标出预计耗尽时间。
-- **上周期参考曲线**：半透明虚线表示上一有效周期同阶段的消耗轨迹，并在末端标注上周期最终用量；若上周期曾提前重置，末端会以空心圆点标出。
-- **右轴柱状图**：表示固定时间窗内的新增消耗百分比。
-- **竖向参考线**：**红色竖虚线**标示当前周期起点与下次重置时间（右端标注具体星期与时间）；**灰色竖线**标示当前时刻。
+> 查询结果来自插件配置的账号。要让其他人也能查询，请先核对[查询权限](#access)。在群聊中发出的结果对全群可见。
 
----
+<a id="docker"></a>
+## Docker 部署时如何配置查询指令
 
-## 快速安装与配置
+**插件在 AstrBot 容器里运行。** WebUI 填容器内路径，`~` 指容器内运行用户的家目录。宿主机上安装的程序和登录状态不会自动带入容器。只需配置要用的指令，单独订阅 Codex 公开公告可以跳过本节。
 
-### 1. 安装插件
+以下命令在**宿主机的 Compose 项目目录**执行，沿用 [AstrBot 官方示例](https://github.com/AstrBotDevs/AstrBot/blob/master/compose.yml)中的服务名 `astrbot`。如有不同，用第一条命令查服务名并替换。登录 CLI 和测试时请使用与 AstrBot 相同的用户。
 
-任选其一：
-- **AstrBot WebUI 安装**：在插件管理页上传本插件压缩包并启用。
-- **手动安装**：将插件目录放入 AstrBot 的 `data/plugins/astrbot_plugin_ai_usage`，重启 AstrBot 或在 WebUI 中重载插件。
+```sh
+docker compose config --services
+docker compose exec -T astrbot sh -c 'id && echo "HOME=$HOME"'
+```
 
-插件加载时会自动安装 `requirements.txt` 中的依赖：`matplotlib>=3.7`、`aiohttp>=3.9`（Windows 环境额外安装 `tzdata`）。
+使用 `docker run` 部署时，将下文的 `docker compose exec -T astrbot` 换成 `docker exec -i 容器名`。进入终端或交互登录时，将 `docker compose exec astrbot` 换成 `docker exec -it 容器名`。
 
-> **本地图片发送提示**：图卡通过本地文件路径发送，消息协议端（如 NapCat）需与 AstrBot 运行在同一台主机或共享同一本地文件目录。
+<a id="docker-files"></a>
+### `/codex` 和 `/claude` 读取挂载的文件
 
-### 2. 先选择使用方式
+这两条指令无需在容器里安装 Codex 或 Claude Code。先确认所需文件存在于 **Docker 宿主机**。如果 AstrBot 部署在服务器上，它无法直接读取你个人电脑上的文件。
 
-四个平台的额度监控和 Codex 公开重置公告默认关闭。如需查询或记录个人额度，或接收重置提醒，请先用运行 AstrBot 的系统用户配置账号，再在对应平台打开“启用额度监控”。按下表配置后，保存并重载插件。旧版 WebUI 的下拉框可能只显示英文，三种记录方式分别对应 `scheduled`、`manual`、`off`。旧版也可能不折叠高级设置、不能选取会话或不遮盖代理字段。
+| 查询方式 | 宿主机上要准备什么 | WebUI → 对应平台 → 高级设置 |
+|---|---|---|
+| `/codex` 在线 | CLIProxyAPI 等工具生成的 `codex-*.json`，文件顶层有 `access_token` 和 `account_id`。插件只扫描目录第一层 | 「账号认证目录」`codex_auth_dir` 填 `/run/ai-usage/codex-auth`，关闭「离线模式」 |
+| `/codex` 离线 | 使用过 Codex 后，`~/.codex/sessions` 下有包含 `rate_limits` 的 `.jsonl` 会话记录 | 「本地数据目录」`codex_home` 填 **`/run/ai-usage/codex`**，插件会自动追加 `sessions`。只读日志时开启「离线模式」`offline_only` |
+| `/claude` | Claude Code 登录后生成的 `.credentials.json`，含有效的 `claudeAiOauth.accessToken`。Linux 容器无法读取宿主机的 macOS 钥匙串 | 「凭据文件路径」`claude_credentials_path` 填 **`/run/ai-usage/claude.json`**，需包含文件名 |
+
+插件不会直接读取 `~/.codex/auth.json`。只有 Codex CLI 使用记录时，可选离线查询。离线模式下，`/codex 刷新` 只会重读会话日志。个人重置提醒需要在线账号。
+
+若想优先在线查询，失败时回退到本地会话，请同时挂载两项 Codex 数据、填好两个路径并关闭「离线模式」。没有匹配的认证文件或全部在线账号都没有可用额度窗口时，插件才会尝试读取日志。
+
+在原 Compose 文件的 `services.astrbot.volumes` 下**只追加需要的挂载行**，保留原有数据卷、端口和其他设置。左侧改为实际宿主机路径，右侧与上表保持一致。如果 CLIProxyAPI 也在容器里，左侧填它映射到宿主机的认证目录。
+
+示例中的 `:ro` 表示[只读挂载](https://docs.docker.com/engine/storage/bind-mounts/)。容器仍能读取文件内容，包括会话中的聊天记录。请只挂载所需文件或目录，认证目录只放要查询的账号。
+
+```yaml
+services:
+  astrbot:
+    volumes:
+      - ./data:/AstrBot/data  # 官方示例已有，保留你的原挂载
+      # 以下三行按需选用
+      - /srv/ai-usage/codex-auth:/run/ai-usage/codex-auth:ro
+      - /home/alice/.codex/sessions:/run/ai-usage/codex/sessions:ro
+      - /home/alice/.claude/.credentials.json:/run/ai-usage/claude.json:ro
+```
+
+确认原有 `/AstrBot/data` 已持久化后，校验配置并[应用挂载变更](https://docs.docker.com/reference/cli/docker/compose/up/)。仅执行 `docker compose restart` 不会应用新增挂载。
+
+```sh
+docker compose config -q && docker compose up -d astrbot
+```
+
+<details>
+<summary>检查容器能否读取挂载的文件（不输出文件名或内容）</summary>
+
+只需看到所选数据源返回 `OK`。这一步检查文件名和读取权限，凭据是否有效还需通过聊天指令验证。
+
+```sh
+docker compose exec -T astrbot python - <<'PY'
+import os
+from pathlib import Path
+
+root = Path("/run/ai-usage")
+for name, pattern in [
+    ("Codex 在线", "codex-auth/codex-*.json"),
+    ("Codex 离线", "codex/sessions/**/*.jsonl"),
+    ("Claude Code", "claude.json"),
+]:
+    readable = any(p.is_file() and os.access(p, os.R_OK) for p in root.glob(pattern))
+    print(name, "OK" if readable else "未挂载或不可读")
+PY
+```
+
+</details>
+
+使用 `docker run` 部署时，在原启动命令的镜像名前加对应的 `-v` 参数，例如 `-v /srv/ai-usage/codex-auth:/run/ai-usage/codex-auth:ro`，保留原数据卷和启动参数并重建容器。
+
+<a id="docker-qwen"></a>
+### `/qwen` 在容器内登录千问
+
+先检查容器中的 Node.js 和 npm。若插件提示安装 Node.js 18，请以[千问 CLI 官方要求](https://platform.qianwenai.com/docs/api-reference/preparation/cli)为准，通过 npm 安装需要 **Node.js 20 或更高版本**。缺少运行环境时，先在 AstrBot 镜像中补齐。
+
+```sh
+docker compose exec -T astrbot node --version
+docker compose exec -T astrbot npm --version
+docker compose exec -T astrbot npm install -g @qianwenai/qianwen-cli
+docker compose exec -T astrbot sh -c 'command -v qianwen'
+```
+
+容器没有浏览器时，分两步授权。在自己的浏览器按第一条命令返回的提示完成授权，再执行后两条命令。最后应返回 Token Plan 状态。
+
+```sh
+docker compose exec -T astrbot qianwen auth login --init-only --format json
+docker compose exec -T astrbot qianwen auth login --complete --timeout 180
+docker compose exec -T astrbot qianwen subscription tokenplan status --format json
+```
+
+在「千问 Token Plan → 高级设置」中，「千问 CLI 路径」`qianwen_command` 一般留空。若插件找不到程序，填 `command -v qianwen` 输出的绝对路径，例如 `/usr/local/bin/qianwen`。**只填可执行文件路径**，插件会追加查询参数。若 Node.js 不在运行环境的 `PATH` 中，「Node.js 目录」`node_dir` 填包含 `node` 的目录。
+
+<a id="docker-agy"></a>
+### `/agy` 在容器内登录 Antigravity
+
+用 `docker compose exec astrbot bash` 进入容器，按 [Antigravity CLI 的 Linux 安装说明](https://antigravity.google/docs/getting-started/?tab=cli)安装 `agy`，再用 `exit` 回到宿主机。以下按默认安装位置 `$HOME/.local/bin/agy` 演示[无浏览器登录](https://antigravity.google/docs/install/?tab=cli)。在自己的浏览器完成授权，按提示把授权码粘回终端。
+
+```sh
+docker compose exec astrbot sh -c '"$HOME/.local/bin/agy" login --no-browser'
+docker compose exec -T astrbot sh -c '"$HOME/.local/bin/agy" -p /usage --output-format json'
+```
+
+第二条命令应能直接返回额度数据。在「Antigravity → 高级设置 → 额度查询命令」`agy_command` 中填写**带参数的完整命令**。若容器内 `HOME=/root`，可填下面这一行。其他用户请替换成实际绝对路径，插件不会用 Shell 展开 `$HOME` 或 `~`。
+
+```text
+/root/.local/bin/agy -p /usage --output-format json
+```
+
+> 两个 CLI 都需能在无人值守时查询。临时安装在容器内的程序和登录状态可能随容器重建丢失。长期使用建议将程序安装到自定义镜像中，运行时再登录，按 CLI 的存储方式持久化必要数据。请勿把凭据写入镜像、提交到仓库或将授权码和原始输出发到群里。
+
+### 在聊天中验证
+
+完成所选平台的配置后，确认[「启用额度监控」和「指令查询」](#start)均已打开，保存并重载插件。用管理员账号私聊发送 `/codex 刷新`、`/claude 刷新`、`/qwen 刷新` 或 `/agy 刷新`。还可以发送 `/usage_status` 查看本次启动后的更新情况。
+
+<a id="troubleshooting"></a>
+## 常见问题
+
+| 现象 | 优先检查 |
+|---|---|
+| 指令没回复，或只提示过一次「额度查询未启用」 | 用管理员私聊并带上 `/` 前缀，检查[权限模式](#access)和平台的「启用额度监控」「指令查询」。无权限时默认静默，未启用时每条指令只提示一次 |
+| `/codex` 显示「未找到 Codex 账号」或「本地会话」 | 确认容器能读到所选文件。在线查询检查文件名、顶层字段和「离线模式」开关。出现「本地会话」时请以日志采样时间为准 |
+| `/claude` 提示凭据过期 | 在维护该凭据的环境中运行 Claude Code 刷新登录，确认容器读到新文件。若宿主机替换了单独挂载的文件，可能需要重新创建容器 |
+| 宿主机能查，容器里找不到命令或提示未登录 | 用上面的容器命令复查执行用户、`HOME` 和程序路径。若 `agy` 报钥匙串错误，按[官方排障说明](https://antigravity.google/docs/cli/troubleshooting/)检查容器内的 D-Bus 和密钥环服务 |
+| Codex 在线查询连不上代理 | 默认桥接网络中，`127.0.0.1` 指 AstrBot 容器自身。代理与 AstrBot 在[同一 Compose 网络](https://docs.docker.com/compose/how-tos/networking/)时，「账号查询代理」可填服务名和容器端口，例如 `http://proxy:7890` |
+| 有文字但没有图卡 | 确认「通用设置 → 额度图卡」已开启且有可绘制的数据。若 NapCat 等协议端需要直接读本地图片，请让它也能通过相同路径读取图卡。可先关闭图卡验证完整文字回复 |
+
+<a id="modes"></a>
+## 记录与提醒
+
+按使用场景选择对应平台的设置，保存后重载插件。旧版 WebUI 可能只显示英文选项，定时记录、仅查询时记录、不保存历史分别对应 `scheduled`、`manual`、`off`。旧版也可能不折叠高级设置、不能选取会话或不遮盖代理字段。
 
 | 使用场景 | 指令查询 | 记录模式 | 重置提醒 | 后台行为 |
 |---|---|---|---|---|
@@ -77,7 +201,7 @@
 
 **“仅查询时记录”不会自动更新提醒。** 开启重置提醒后，首次查询会安排下一次提醒。每次重置后需重新查询，获取新的重置时间。如需自动提醒且不保存用量，请选择“不保存历史”。切换记录模式会保留已有历史，关闭额度图卡只影响回复样式。
 
-### 3. 提醒接收会话
+### 提醒接收会话
 
 在对应平台的“提醒接收会话”中选择群聊或私聊。旧版没有选择器时可以手动填写。也可以由 AstrBot 管理员在目标会话发送 `/usage_status`，复制返回的完整标识，例如 `aiocqhttp:GroupMessage:123456789`。每行一个，不能只填群号。群内全员可见，查询白名单不限制消息可见范围。
 
@@ -89,7 +213,8 @@
 
 个人提醒依据最近取得的截止时间，不保证平台已恢复额度。插件每轮检查后等待 10 秒，网络和消息平台可能造成延迟。相同账号、周期、到期时间和目标的发送结果保存在本机，重启后继续处理。单条失败后从 30 秒开始逐步延长重试间隔，最长 30 分钟。同群其他提醒继续处理，其他会话可并行发送。成功后按事件和目标去重。如果消息实际发出但平台回执丢失，或发送成功后在本地记录前崩溃，重试仍可能重复。
 
-### 4. 通用配置和平台差异
+<a id="providers"></a>
+## 通用配置和平台差异
 
 通用设置包括指令防误触（`require_command_prefix`）、额度图卡（`enable_image_card`）、显示时区（`timezone`，默认 `Asia/Shanghai`）和历史保留期（`history_days`）。前两项默认开启。
 
@@ -109,9 +234,9 @@
 
 四个平台的“提醒接收会话”分别对应 `agy_reset_targets`、`claude_reset_targets`、`qwen_reset_targets` 和 `codex_reset_targets`。未选择周期或未填写有效会话时不发送个人提醒。
 
-#### 高级设置
+### 高级设置
 
-通常无需展开各平台的 `advanced` 分组。
+使用默认路径时通常无需展开「高级设置」（`advanced`）。Docker 用户请按[容器内的实际路径](#docker)填写。
 
 - Antigravity 可调整 `agy_command`、`agy_timeout`（默认 90 秒）。找不到 agy 时只需替换程序路径，保留参数。排障日志默认关闭。
 - Claude 可调整 `claude_credentials_path`。Antigravity、Claude、千问切换账号时请一并修改 `agy_weekly_account`、`claude_account`、`qwen_account` 账号别名，重载后分别记录历史与提醒。留空沿用原记录。
@@ -119,7 +244,8 @@
 - Codex 可设置 `codex_auth_dir`、`codex_proxy_url`（仅用于账号请求）和 `codex_home`（默认 `~/.codex`，应包含 `sessions`）。离线查询显示记录时间，过期额度显示未知。开启“离线模式”后不会发起账号请求，也不能启用个人提醒，公开公告仍独立工作。生图窗口仅在数据目录有外部 `codex_image_limit.json` 快照时展示。
 - 查询通常在 2 分钟内复用千问和 Codex 的结果，Antigravity 和 Claude 在 3 分钟内复用最近有效采集。到达已知重置时间后会重新采集。发送“刷新”可立即重查，定时采集独立于手动查询缓存。
 
-#### Codex 公开重置公告与图卡
+<a id="codex-resets"></a>
+### Codex 公开重置公告与图卡
 
 “公开重置公告”（`announcements`）独立于账号额度监控和个人提醒。选择“仅收集”或“收集并推送”后，默认每 10 分钟读取 [Codex Resets 状态](https://codex-resets.com/api/v1/status) 和[历史](https://codex-resets.com/api/v1/resets)。请求不携带账号凭据。默认沿用 Codex 的“提醒接收会话”。如需分开发送，可在高级设置中将“公告接收会话”（`announcement_targets`）设为群聊，将个人提醒设为私聊。填入的会话全部无效时会提示错误，不会转发给个人提醒的接收人。**只收个人提醒时请把公告设为“关闭”。**
 
@@ -127,24 +253,24 @@
 
 “5 小时独立图表”（`codex_5h_chart`）默认关闭，此时在周图副标题中显示 5 小时摘要。多账号文字列出全部，图卡优先选择有周额度的账号并显示编号。开启“显示重置公告”（`codex_reset_chart`）后，文字附最近匹配的公告，图上仅在原定到期前采样用量下降超过 5 个百分点且有匹配公告时标记提前重置。关闭公告联网后仍能展示已保存的公告。
 
-<a id="upgrade"></a>
-### 5. 备份、升级与回退
+<a id="charts"></a>
+## 图表阅读说明
 
-**升级前请备份。** 停止 AstrBot 后，可在解压的新插件目录运行下面的本地命令。将两个路径换成实际数据目录和一个尚未创建的备份目录。
+图卡采用深色竖屏布局，标题栏用品牌图标区分平台。发送图卡时附精简摘要，关闭图卡或出图失败时回复完整文字报告。
 
-```sh
-python3 tools/backup_usage.py /path/to/AstrBot/data /path/to/backup-before-upgrade
-```
+- **左轴**显示已用比例（0–100%）。彩色阶梯线表示实际用量，白色实线表示按时间匀速消耗的用量，白色淡虚线延伸到重置点。
+- **红色填充**表示消耗快于匀速，可能提前耗尽。**绿色填充**表示消耗慢于匀速。
+- **预测虚线**从当前用量向后延伸。如果预计在重置前用完，红色 `X` 标出预计耗尽时间。
+- **半透明虚线**对齐上一有效周期的同一阶段，末端标出最终用量。空心圆点表示上周期提前重置。
+- **右轴柱状图**显示每个时间段内新增的消耗百分比。**红色竖虚线**标出周期起点和下次重置时间，**灰色竖线**标出当前时刻。
 
-脚本只读取对应插件的配置、默认白名单和 `usage.db`，按原相对路径备份，并校验 SQLite 副本。自定义白名单及外部登录文件需另行保管。备份可能含代理凭据，请限制访问，不要上传或提交。已经被其他版本删除的字段只能从旧备份恢复。
+### 耗尽时间如何估算
 
-- 首次启动会转换原扁平配置和分组配置。兼容字段在 WebUI 隐藏，供 [AstrBot 配置加载器](https://docs.astrbot.app/dev/star/guides/plugin-config.html) 保留旧值。以后只需调整可见字段。请完整恢复同版本的配置，不要拼接新旧分组。检测到单独恢复旧平台分组时会保留路径和手动记录选项，旧提醒不会自动重新订阅，请核对周期和接收会话。
-- 查询权限由“权限模式”决定。统一权限的旧版已关闭拦截或选择 `off` 时，完整升级为所有人可查。早期版本各指令权限不同，部分 1.2 之前的 `off` 无法区分是仅开放千问还是全员可查。遇到这种情况，或在新版中只恢复旧权限分组且选了 `off`，会先改为插件白名单，请核对后按需开放。纯数字 QQ 号仅适用于 OneBot，其他平台请确认已加平台名前缀。最早版本的 Codex 离线数据源继续保持离线。原来没有千问独立开关的扁平版本保留原有千问查询和自动采集选择。
-- 原先千问、Codex 关闭自动采集时，升级为仅查询时记录。旧公告来源为空列表或格式异常时不自动订阅公告。原有缓存、预测参考、保留期和公告间隔继续生效。千问比例自动转为百分数。
-- Codex 在线 5 小时提醒通过同一次采集的周额度账号标识核对旧记录。缺乏足够依据时暂不发送，管理员可用 `/usage_status` 检查并通过 `/codex 刷新` 补充确认。无法访问认证目录时保留待发提醒。确认账号已移除后停止提醒。旧历史仍在原序列，不把无法识别的用量拼到新账号。上轮测试版若已清除了投递凭据，本版会尝试从采样恢复仍有效的计划，无法判定是否已送达的过期消息不会补发。
-- 回退前也请停机，备份当前版本。旧版无法表示只提醒、分会话推送等选择。插件保留 1.0.1 起分组版可读的路径、代理和估算参数，已转换的旧推送开关会关闭，避免降级后误发。回退到 1.0.0 或者更早的扁平配置版本必须恢复对应备份，否则会丢失账号路径和权限。需要完整回退时，请恢复对应版本插件和同一备份中的配置、白名单及数据库。不要将旧数据库的 WAL、SHM 文件混入另一份快照。用旧快照恢复后，快照之后的采样和投递记录不会自动合并，请先核对接收会话和待发状态。
+5 小时额度按本周期平均速度估算，前 10 分钟不预测。周、月额度在周期开始 6 小时后才预测，有足够历史时按 **70% 周期均速 + 30% 近期均速** 估算，否则只用周期均速。周额度默认看最近 24 小时，月额度的近期窗口至少覆盖本周期的 15%。
 
-### 6. 周图卡套餐倍率折算
+如果平台先预扣再退回额度，分析和绘图时会在同一周期内平滑短时尖峰（`suffix_min`）。数据库仍保留原始采样，平滑处理不会跨过重置点。
+
+### 周图卡套餐倍率折算
 
 `/codex` 和 `/agy` 的周图卡可按套餐倍率估算历史用量。比如从 5× 升到 20×，原来已用 80% 的点会画在约 20%。平台返回的原始百分比仍保存在数据库，当前剩余额度照常显示。确认仍在同一周期时，折算后的点接到主曲线。发生重置时，用虚线显示上周期参考。若在计划重置前切换套餐且无法确认额度延续，则标记「切换前」。此功能仅用于周额度。
 
@@ -171,13 +297,14 @@ my-agy | 2026-12-08T12:00:00+08:00 | 5
 
 ---
 
+<a id="access"></a>
 ## 权限与防误触
 
 `/agy`、`/claude`、`/qwen`、`/codex` 全部统一使用本插件的 `access` 分组与 `general.require_command_prefix` 配置：
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `general.require_command_prefix` | `true` | 开启后私聊直接发送裸词 `agy`/`qwen`/`codex` 不会触发，需带 `/`、`／`、`!` 前缀或 `@` / 引用 |
+| `general.require_command_prefix` | `true` | 开启后私聊直接发送裸词 `agy`/`claude`/`qwen`/`codex` 不会触发，需带 `/`、`／`、`!` 前缀或 `@` / 引用 |
 | `access.whitelist_source` | `"inherit"` | 权限模式，支持 `inherit` / `custom` / `off`（详见下方说明） |
 | `access.admin_ids` | `[]` | 查询白名单，允许所列用户在私聊和群聊中查询，不授予管理权限 |
 | `access.whitelist_file` | `""` | 白名单文件，填写 JSON 文件路径。留空使用 `data/plugin_data/astrbot_plugin_ai_usage/work_whitelist.json` |
@@ -208,6 +335,47 @@ my-agy | 2026-12-08T12:00:00+08:00 | 5
 - **提醒状态**单独保存截止时间、事件和投递结果。不保存历史模式不追加用量采样，仍需在内存中处理当前额度。开启图卡时数据目录可能有最近生成的图片。公开公告和到点事件在写入新事件时清理超过 30 天的记录。
 - **排障日志**由 Antigravity 高级设置中的 `keep_raw_log` 控制，新装默认关闭。写入前会遮盖常见登录字段、授权头和邮箱，日志里仍可能有其他账号信息。只在允许保存历史且开启日志时写入 `raw/agy-YYYY-MM-DD.jsonl`，默认保留 30 天，按 `raw_log_days` 在启动及日常维护时清理。
 - **账号凭据**在本机读取。Claude 和 Codex 在线额度查询会向对应服务发送授权信息，公开公告查询不携带账号凭据。请限制配置目录、账号文件和插件数据目录的访问权限。
+
+---
+
+<a id="upgrade"></a>
+## 备份、升级与回退
+
+### 哪些版本需要迁移配置
+
+从 **`v1.2.2` 或更早的发布版** 升级到 **`v1.3.0`** 时，插件会在首次加载时[自动迁移配置](settings.py)。无需手改 JSON 或逐版升级。全新安装无需迁移。
+
+若用过标为 `v1.2.2` 的开发版，且已成功迁移到包含「指令查询」和「记录模式」的配置，升级到 `v1.3.0` 时无需重复迁移。
+
+| 升级前的版本 | 迁移内容 | 升级后请核对 |
+|---|---|---|
+| `v1.0.0` 及以前 | 扁平配置转入六个分组。`v0.1.0` 的 Codex 保持离线。原先没有千问独立开关的版本保留千问查询和采集设置 | 各平台启用状态、账号路径和查询白名单 |
+| `v1.0.1` 至 `v1.2.2` | 已使用六分组，原采集设置转为「记录模式」，路径、代理和估算参数移到「高级设置」 | 查询权限、记录模式和高级设置中的路径。Docker 用户请核对容器内路径 |
+| 使用过旧提醒开关的开发版 | 旧推送设置转为提醒周期和公开公告选项 | 在目标会话发送 `/usage_status`，核对周期、接收会话和 Codex 公告开关 |
+
+### 升级前备份
+
+停止 AstrBot 后，在解压的新插件目录运行下面的本地命令。将两个路径换成实际数据目录和一个尚未创建的备份目录。Docker 使用 `./data:/AstrBot/data` 时，第一个参数填宿主机上该 `data` 目录的绝对路径。
+
+```sh
+python3 tools/backup_usage.py /path/to/AstrBot/data /path/to/backup-before-upgrade
+```
+
+脚本只读取对应插件的配置、默认白名单和 `usage.db`，按原相对路径备份，并校验 SQLite 副本。自定义白名单及外部登录文件需另行保管。备份可能含代理凭据，请限制访问，不要上传或提交。已经被其他版本删除的字段只能从旧备份恢复。
+
+### 升级后检查
+
+- 先核对**查询权限**。统一权限的旧版已关闭拦截或选择 `off` 时，完整升级后所有人可查。部分 `v1.2.0` 以前的配置无法区分 `off` 是仅开放千问还是全员可查。遇到这种情况，或只恢复选择了 `off` 的旧权限分组时，插件会先限制为仅白名单可查。纯数字 QQ 号仅适用于 OneBot，其他平台请补齐平台名前缀。
+- 原先关闭自动采集的千问和 Codex 会改为**「仅查询时记录」**。旧公告来源为空列表或格式异常时不自动订阅公告。原有缓存、预测参考、保留期和公告间隔继续生效。千问比例自动转为百分数。
+- 使用过 **Codex 5 小时提醒**的管理员可用 `/usage_status` 检查状态，通过 `/codex 刷新` 补充账号信息。插件通过同一次采集的周额度账号标识核对旧提醒。无法确认账号时暂停发送，无法访问认证目录时保留待发提醒，确认账号已移除后停止提醒。无法识别的用量留在原历史中。若旧测试版已清除投递凭据，插件会尝试从采样恢复仍有效的计划，无法判定是否已送达的过期消息不会补发。
+
+### 恢复配置与回退
+
+兼容字段在 WebUI 隐藏，供 [AstrBot 配置加载器](https://docs.astrbot.app/dev/star/guides/plugin-config.html) 保留旧值。以后只需调整可见字段。请完整恢复同版本的配置，不要拼接新旧分组。检测到单独恢复旧平台分组时会保留路径和手动记录选项，旧提醒不会自动重新订阅，请核对周期和接收会话。
+
+回退前也请停机，备份当前版本。旧版无法表示只提醒、分会话推送等选择。插件保留 `v1.0.1` 起分组版可读的路径、代理和估算参数，已转换的旧推送开关会关闭，避免降级后误发。**回退到 `v1.0.0` 或更早版本必须恢复对应备份**，否则会丢失账号路径和权限。
+
+需要完整回退时，请恢复对应版本插件和同一备份中的配置、白名单及数据库。不要将旧数据库的 WAL、SHM 文件混入另一份快照。用旧快照恢复后，快照之后的采样和投递记录不会自动合并，请先核对接收会话和待发状态。
 
 ---
 

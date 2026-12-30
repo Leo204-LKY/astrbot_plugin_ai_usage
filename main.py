@@ -37,7 +37,7 @@ PLUGIN_NAME = "astrbot_plugin_ai_usage"
 @register(
     PLUGIN_NAME,
     "likey",
-    "AI 额度监控与查询：/agy、/claude、/qwen、/codex",
+    "查询剩余额度、接收重置提醒、查看用量趋势图（/agy、/claude、/qwen、/codex）",
     "1.2.2",
 )
 class UsagePlugin(Star):
