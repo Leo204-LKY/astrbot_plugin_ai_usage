@@ -572,6 +572,22 @@
           "收集并推送"
         ]
       },
+      "announcement_post": {
+        "description": "公告附上 X 推文",
+        "type": "string",
+        "default": "off",
+        "hint": "仅用于公开重置公告推送。中文翻译取自 Codex Resets 简体中文页，暂无译文时附上英文原文。",
+        "options": [
+          "off",
+          "en",
+          "zh"
+        ],
+        "labels": [
+          "关闭",
+          "英文原文",
+          "中文翻译"
+        ]
+      },
       "codex_enable": {
         "description": "启用额度监控",
         "type": "bool",

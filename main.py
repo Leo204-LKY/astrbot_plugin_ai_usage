@@ -25,7 +25,7 @@ except ImportError:  # 旧版或简化宿主
 
 from . import agy_collectors, agy_report, claude_collectors, claude_report, codex_report, qwen_collectors, qwen_report
 from .codex_collectors import CACHE_SECONDS, CodexCollector, CodexSnapshot
-from .codex_reset_collectors import SOURCES, fetch_status, quota_reset_source
+from .codex_reset_collectors import SOURCES, fetch_status, fetch_translations, quota_reset_source
 from .gate import check_permission
 from .quota import QuotaMultipliers
 from .settings import PROVIDERS, get_setting, migrate_config
@@ -833,9 +833,21 @@ class UsagePlugin(Star):
             batches = {(target, key) for target, items in deliveries.items() for key in items}
             self._retries = {k: state for k, state in self._retries.items() if k in batches}
             self._sent_uncommitted.intersection_update((t, e.key) for t, e in pending)
-            await asyncio.gather(*(self._send_target(t, items, tz) for t, items in deliveries.items()))
+            post_mode = self._cfg("codex", "announcement_post", "off")
+            translations = {}
+            if post_mode == "zh" and any(
+                events[0].post_id
+                and self._retries.get((target, key), (0, 0))[1] <= time.monotonic()
+                for target, items in deliveries.items() for key, events in items.items()
+            ):
+                try:
+                    translations = await fetch_translations()
+                except Exception as exc:
+                    logger.warning(f"[codex] 获取推文译文失败，回退到英文原文: {type(exc).__name__}")
+            await asyncio.gather(*(self._send_target(t, items, tz, post_mode, translations)
+                                   for t, items in deliveries.items()))
 
-    async def _send_target(self, target, batches, tz):
+    async def _send_target(self, target, batches, tz, post_mode, translations):
         for key, events in batches.items():
             retry_key = (target, key)
             attempts, retry_at = self._retries.get(retry_key, (0, 0))
@@ -854,7 +866,8 @@ class UsagePlugin(Star):
                     elif event.source in ("weekly", "5h") and len(unsent) > 1:
                         event = replace(event, plan=str(len(unsent)))
                     can_query = self._cfg("codex", "codex_enable", False) and self._cfg("codex", "query_enabled", True)
-                    text = event.notification(tz, can_query=can_query)
+                    text = event.notification(tz, can_query=can_query, post_mode=post_mode,
+                                              translation=translations.get(event.post_id, ""))
                     sent = await asyncio.wait_for(self.context.send_message(target, MessageChain().message(text)), 30)
                     if sent is False:
                         raise RuntimeError("Delivery failed")

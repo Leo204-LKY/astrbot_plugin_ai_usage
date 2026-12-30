@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from html.parser import HTMLParser
 
 import aiohttp
 
@@ -37,10 +38,16 @@ class Reset:
     effective: float | None = None
     window: str = ""
     plan: str = ""
+    post_text: str = ""
 
     @property
     def scheduled(self) -> bool:
         return self.key.startswith("scheduled:")
+
+    @property
+    def post_id(self) -> str:
+        key = self.key.removeprefix("scheduled:")
+        return key[2:] if key.startswith("x:") else ""
 
     @property
     def scope(self) -> str:
@@ -54,7 +61,7 @@ class Reset:
         parts = ["Codex 重置公告", _format_time(self.announced, tz), self.kind_label, self.scope]
         return " · ".join(filter(None, parts)) + (f"\n{self.url}" if self.url else "")
 
-    def notification(self, tz, *, can_query=True) -> str:
+    def notification(self, tz, *, can_query=True, post_mode="off", translation="") -> str:
         if self.source.startswith("qwen:monthly"):
             return f"🔄 千问 Token Plan · 月度额度已到重置时间\n{_format_time(self.announced, tz)}"
         if self.source.startswith("antigravity:"):
@@ -82,6 +89,10 @@ class Reset:
             lines.append(f"适用范围：{self.scope}")
         if self.source:
             lines.append(f"来源：{self.source}")
+        if post_mode == "zh" and translation:
+            lines.extend(["", f"X 推文（中文翻译）：{translation}"])
+        elif post_mode in ("en", "zh") and self.post_text:
+            lines.extend(["", f"X 推文（英文原文）：{self.post_text}"])
         if self.url:
             lines.append(f"原帖：{self.url}")
         if can_query:
@@ -118,7 +129,9 @@ def _parse_event(row: dict, *, scheduled: bool = False) -> Reset | None:
         key = "observed:" + key
     elif source["type"] != "x_post" or row.get("status") == "scheduled":
         return None
-    return Reset(key, announced, row["reset_type"], source["url"], "codex-resets.com", effective)
+    text = row.get("text") if source["type"] == "x_post" else None
+    return Reset(key, announced, row["reset_type"], source["url"], "codex-resets.com", effective,
+                 post_text=text.strip() if isinstance(text, str) else "")
 
 
 def parse_resets(payload: dict) -> list[Reset]:
@@ -140,6 +153,49 @@ def parse_status(payload: dict) -> list[Reset]:
         if plan:
             events.append(plan)
     return events
+
+
+class _TranslationParser(HTMLParser):
+    """中文版历史列表按推文 ID 匹配，跳过 observed 等站点记录。"""
+
+    def __init__(self):
+        super().__init__()
+        self.posts: dict[str, str] = {}
+        self._post_id = ""
+        self._parts = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "li":
+            self._post_id = dict(attrs).get("data-tweet-id") or ""
+            self._parts = None
+        elif tag == "p" and self._post_id.isdecimal() and dict(attrs).get("data-role") == "tweet-display-text":
+            self._parts = []
+        elif tag == "br" and self._parts is not None:
+            self._parts.append("\n")
+
+    def handle_data(self, data):
+        if self._parts is not None:
+            self._parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "li":
+            self._post_id = ""
+            self._parts = None
+        elif tag == "p" and self._parts is not None:
+            text = "".join(self._parts).strip()
+            if re.search(r"[一-鿿]", text):
+                self.posts[self._post_id] = text
+            self._parts = None
+
+
+async def fetch_translations() -> dict[str, str]:
+    parser = _TranslationParser()
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+        async with session.get("https://codex-resets.com/zh-CN") as response:
+            response.raise_for_status()
+            parser.feed(await response.text())
+            parser.close()
+    return parser.posts
 
 
 async def _fetch(endpoint: str) -> dict:

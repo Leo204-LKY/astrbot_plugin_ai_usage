@@ -200,7 +200,8 @@ class FailureTests(unittest.IsolatedAsyncioTestCase):
         with db.db:
             db.db.executemany("INSERT INTO codex_watch VALUES (?,?)",
                               [(TARGET, self.now - 800), ("source:5h", self.now - 800)])
-            db.db.execute("INSERT INTO codex_events VALUES (?,?,?,?,?,?,?,?)",
+            db.db.execute("INSERT INTO codex_events(id,announced,kind,url,source,effective,window,plan) "
+                          "VALUES (?,?,?,?,?,?,?,?)",
                           (pending, self.now - 200, "5h", "", "5h", None, "5h", ""))
             db.db.execute("INSERT INTO codex_delivery VALUES (?,?,?)",
                           (pending, TARGET, self.now - 150 if delivered else None))

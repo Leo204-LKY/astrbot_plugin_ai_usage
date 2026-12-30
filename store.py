@@ -38,12 +38,15 @@ class Store:
                 PRIMARY KEY(source, item, deadline));
             CREATE TABLE IF NOT EXISTS codex_events(
                 id TEXT PRIMARY KEY, announced REAL, kind TEXT, url TEXT, source TEXT,
-                effective REAL, window TEXT, plan TEXT);
+                effective REAL, window TEXT, plan TEXT, post_text TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS codex_delivery(
                 event_id TEXT, target TEXT, sent REAL, PRIMARY KEY(event_id, target));
             CREATE TABLE IF NOT EXISTS codex_watch(
                 name TEXT PRIMARY KEY, started REAL);
         """)
+
+        if "post_text" not in {row[1] for row in self.db.execute("PRAGMA table_info(codex_events)")}:
+            self.db.execute("ALTER TABLE codex_events ADD COLUMN post_text TEXT NOT NULL DEFAULT ''")
 
     def configure_watch(self, names: set[str], now: float, *, public_push=True):
         self._watches = names
@@ -118,10 +121,13 @@ class Store:
                 if event.scheduled and (not event.effective or event.effective <= now):
                     continue
                 inserted = self.db.execute(
-                    "INSERT OR IGNORE INTO codex_events VALUES (?,?,?,?,?,?,?,?)",
+                    "INSERT OR IGNORE INTO codex_events VALUES (?,?,?,?,?,?,?,?,?)",
                     (event.key, event.announced, event.kind, event.url, event.source,
-                     event.effective, event.window, event.plan),
+                     event.effective, event.window, event.plan, event.post_text),
                 )
+                if not inserted.rowcount and event.post_text:
+                    self.db.execute("UPDATE codex_events SET post_text=? WHERE id=? AND post_text<>?",
+                                    (event.post_text, event.key, event.post_text))
                 if event.scheduled:
                     # An active plan is relevant even to newly subscribed sessions.
                     self.db.execute("UPDATE codex_events SET effective=? WHERE id=?", (event.effective, event.key))
@@ -284,7 +290,7 @@ class Store:
                                        "(SELECT 1 FROM codex_delivery WHERE event_id=?)", (key, key)).fetchone():
                         continue
                     self.db.execute(
-                        "INSERT OR IGNORE INTO codex_events SELECT ?,announced,kind,url,source,effective,window,plan "
+                        "INSERT OR IGNORE INTO codex_events SELECT ?,announced,kind,url,source,effective,window,plan,post_text "
                         "FROM codex_events WHERE id=?", (new_key, key))
                     self.db.execute(
                         "INSERT INTO codex_delivery SELECT ?,target,sent FROM codex_delivery WHERE event_id=? "

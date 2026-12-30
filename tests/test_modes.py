@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from test_usage import agy, load_plugin, qw, qwen_report, Store
 from astrbot_plugin_ai_usage import agy_report, claude_report
 from astrbot_plugin_ai_usage.codex_collectors import CodexAccount, CodexCollector, CodexSnapshot
-from astrbot_plugin_ai_usage.codex_reset_collectors import Reset
+from astrbot_plugin_ai_usage.codex_reset_collectors import Reset, _TranslationParser, parse_resets
 from astrbot_plugin_ai_usage.quota import QuotaMultipliers
 from astrbot_plugin_ai_usage.settings import PROVIDERS, get_setting, migrate_config
 
@@ -236,6 +236,38 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         bot.context.send_message.assert_awaited_once()
         self.assertEqual(bot.store.since(0), {})
 
+    async def test_announcement_post_modes(self):
+        targets = {TARGET, "test:GroupMessage:88"}
+        bot = self.make_bot({"codex": {"announcements": "push", "codex_reset_targets": list(targets)}})
+        parser = _TranslationParser()
+        parser.feed('<li data-tweet-id="3"><p data-role="tweet-display-text">已重置<br>祝好运</p></li>'
+                    '<li data-tweet-id="observed-3"><p data-role="tweet-display-text">观察记录</p></li>'
+                    '<li data-tweet-id="4"><p data-role="tweet-display-text">Reset</p></li>')
+        self.assertEqual(parser.posts, {"3": "已重置\n祝好运"})
+        with patch(self.plugin.__module__ + ".MessageChain") as chain, \
+                patch(self.plugin.__module__ + ".fetch_translations",
+                      side_effect=[parser.posts, parser.posts, TimeoutError()]) as fetch:
+            chain.return_value.message.side_effect = lambda text: text
+            for i, (mode, expected) in enumerate([
+                ("off", ""), ("en", "Reset"), ("zh", "已重置\n祝好运"),
+                ("zh", "Reset"), ("zh", "Reset"), ("zh", ""),
+            ], 1):
+                bot.config["codex"]["announcement_post"] = mode
+                row = {"reset_type": "regular", "text": "Reset",
+                       "announced_at": datetime.fromtimestamp(self.now - 10, timezone.utc).isoformat(),
+                       "source": {"type": "observed" if i == 6 else "x_post",
+                                  "url": f"https://x.com/example/status/{i}"}}
+                bot.store.record_events(parse_resets({"data": [row]}), targets, self.now)
+                await bot._push_resets()
+                self.assertEqual(bot.context.send_message.await_count, i * 2)
+                for call in bot.context.send_message.await_args_list[-2:]:
+                    text = call.args[1]
+                    self.assertIn(row["source"]["url"], text)
+                    self.assertEqual("Reset" in text, expected == "Reset")
+                    self.assertEqual("已重置\n祝好运" in text, expected.startswith("已重置"))
+                    self.assertEqual("X 推文" in text, bool(expected))
+            self.assertEqual(fetch.await_count, 3)
+
     async def test_separate_announcement_targets(self):
         cfg = all_platforms("off", True)
         public = "test:GroupMessage:88"
@@ -444,7 +476,8 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         with db.db:
             db.db.executemany("INSERT INTO codex_watch VALUES (?,?)",
                               [(TARGET, self.now - 100), ("source:weekly", self.now - 100)])
-            db.db.execute("INSERT INTO codex_events VALUES (?,?,?,?,?,?,?,?)",
+            db.db.execute("INSERT INTO codex_events(id,announced,kind,url,source,effective,window,plan) "
+                          "VALUES (?,?,?,?,?,?,?,?)",
                           ("weekly:acct:weekly:123", self.now - 30, "weekly", "", "weekly", None, "weekly", ""))
             db.db.execute("INSERT INTO codex_delivery VALUES (?, ?, NULL)", ("weekly:acct:weekly:123", TARGET))
         db.configure_watch({"source:weekly", "target:codex:" + TARGET}, self.now, public_push=False)
