@@ -112,7 +112,6 @@ def load_plugin(root):
     star = modules["astrbot.api.star"]
     star.Star = type("Star", (), {"__init__": lambda self, ctx: None})
     star.Context = object
-    star.register = lambda *args: lambda cls: cls
     event = modules["astrbot.api.event"]
     event.AstrMessageEvent = object
     event.MessageChain = Mock

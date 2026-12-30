@@ -15,7 +15,7 @@ from pathlib import Path
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 try:
@@ -34,12 +34,6 @@ from .store import Store
 PLUGIN_NAME = "astrbot_plugin_ai_usage"
 
 
-@register(
-    PLUGIN_NAME,
-    "likey",
-    "查询剩余额度、接收重置提醒、查看用量趋势图（/agy、/claude、/qwen、/codex）",
-    "1.2.2",
-)
 class UsagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
