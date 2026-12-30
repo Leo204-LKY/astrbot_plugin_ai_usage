@@ -4,9 +4,9 @@
 
 支持 Codex、Claude Code、千问 Token Plan 和 Antigravity。只想接收 [Codex Resets 重置预告和确认](#codex-resets)时，无需配置 Codex 账号。
 
-**[AstrBot Cloud 插件页](https://cloud.astrbot.app/plugin/Leo204-LKY/astrbot_plugin_ai_usage)** · 当前版本 `v1.3.0` · 需要 AstrBot `>= 4.9.2` · [更新日志](CHANGELOG.md)
+**[AstrBot Cloud 插件页](https://cloud.astrbot.app/plugin/Leo204-LKY/astrbot_plugin_ai_usage)** · 当前版本 `v1.3.1` · 需要 AstrBot `>= 4.9.2` · [更新日志](CHANGELOG.md)
 
-> **从 `v1.2.2` 或更早版本升级到 `v1.3.0` 时，请先[备份](#upgrade)。** 插件会在首次加载时自动迁移配置。全新安装可直接开始。
+> **从 `v1.2.2` 或更早版本升级到 `v1.3.0` 或更高版本时，请先[备份](#upgrade)。** 插件会在首次加载时自动迁移配置。全新安装可直接开始。
 
 [安装插件](#install) · [首次查询](#start) · **[Docker 配置](#docker)** · [常见问题](#troubleshooting) · [记录与提醒](#modes) · [查询权限](#access) · [图表说明](#charts)
 
@@ -345,9 +345,9 @@ my-agy | 2026-12-08T12:00:00+08:00 | 5
 
 ### 哪些版本需要迁移配置
 
-从 **`v1.2.2` 或更早的发布版** 升级到 **`v1.3.0`** 时，插件会在首次加载时[自动迁移配置](settings.py)。无需手改 JSON 或逐版升级。全新安装无需迁移。
+从 **`v1.2.2` 或更早的发布版** 升级到 **`v1.3.0` 或更高版本** 时，插件会在首次加载时[自动迁移配置](settings.py)。无需手改 JSON 或逐版升级。全新安装无需迁移。
 
-若用过标为 `v1.2.2` 的开发版，且已成功迁移到包含「指令查询」和「记录模式」的配置，升级到 `v1.3.0` 时无需重复迁移。
+若用过标为 `v1.2.2` 的开发版，且已成功迁移到包含「指令查询」和「记录模式」的配置，升级到 `v1.3.0` 或更高版本时无需重复迁移。
 
 | 升级前的版本 | 迁移内容 | 升级后请核对 |
 |---|---|---|
