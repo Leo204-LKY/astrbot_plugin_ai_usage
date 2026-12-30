@@ -6,12 +6,22 @@ import math
 from datetime import datetime
 
 
+def _read_rules(config: str, identity_field: str) -> list:
+    if config.lstrip().startswith("["):
+        return json.loads(config)
+    rules = []
+    for line in config.splitlines():
+        if not line.strip():
+            continue
+        name, start, multiplier = (part.strip() for part in line.split("|"))
+        rules.append({identity_field: name, "from": start, "multiplier": float(multiplier)})
+    return rules
+
+
 class QuotaMultipliers:
     def __init__(self, config: str, identity_field: str):
         self.rules: dict[str, list[tuple[float, float]]] = {}
-        rows = json.loads(config) if config.strip() else []
-        if not isinstance(rows, list):
-            raise ValueError("倍率配置必须为 JSON 数组")
+        rows = _read_rules(config, identity_field)
         for row in rows:
             if not isinstance(row, dict):
                 raise ValueError("倍率规则必须为 JSON 对象")

@@ -11,7 +11,9 @@ import aiohttp
 def quota_reset_source(provider: str, window: str, account: str = "") -> str:
     if provider == "antigravity":
         return f"{provider}:{window}:{account}"
-    return f"{provider}:{window}" if provider != "codex" else window
+    if provider == "codex":
+        return window
+    return f"{provider}:{window}{account}"
 
 
 def _format_time(ts: float, tz) -> str:
@@ -52,20 +54,21 @@ class Reset:
         parts = ["Codex 重置公告", _format_time(self.announced, tz), self.kind_label, self.scope]
         return " · ".join(filter(None, parts)) + (f"\n{self.url}" if self.url else "")
 
-    def notification(self, tz) -> str:
-        if self.source == "qwen:monthly":
+    def notification(self, tz, *, can_query=True) -> str:
+        if self.source.startswith("qwen:monthly"):
             return f"🔄 千问 Token Plan · 月度额度已到重置时间\n{_format_time(self.announced, tz)}"
         if self.source.startswith("antigravity:"):
             label = "每周" if self.window == "weekly" else "5 小时"
             return (f"🔄 Antigravity · {label}额度已到重置时间\n"
                     f"{self.plan} · {_format_time(self.announced, tz)}")
-        if self.source in ("claude:weekly", "claude:5h"):
+        if self.source.startswith("claude:"):
             label = "7 天" if self.window == "weekly" else "5 小时"
             return f"🔄 Claude Code · {label}额度已到重置时间\n{_format_time(self.announced, tz)}"
         if self.source in ("weekly", "5h"):
             label = "每周" if self.source == "weekly" else "5 小时"
-            return f"🔄 Codex {label}额度已重置\n重置：{_format_time(self.announced, tz)}"
-        title = "📅 Codex 计划重置预告" if self.scheduled else "🔄 Codex 额度已重置"
+            count = f"（{self.plan} 个账号）" if self.plan else ""
+            return f"🔄 Codex {label}额度已到预计重置时间{count}\n{_format_time(self.announced, tz)}"
+        title = "📅 Codex 计划重置预告" if self.scheduled else "🔄 Codex 平台公告 · 额度已重置"
         lines = [
             f"{title} · {self.kind_label}",
             f"发布：{_format_time(self.announced, tz)}",
@@ -81,7 +84,8 @@ class Reset:
             lines.append(f"来源：{self.source}")
         if self.url:
             lines.append(f"原帖：{self.url}")
-        lines.extend(["", "查询余额：/codex 刷新"])
+        if can_query:
+            lines.extend(["", "查询余额：/codex 刷新"])
         return "\n".join(lines)
 
 

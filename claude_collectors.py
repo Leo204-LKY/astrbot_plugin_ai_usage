@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import platform
 import subprocess
@@ -51,7 +52,7 @@ def _fetch_claude(cred_path: str) -> list[Sample]:
     out = []
     names = {"five_hour": ("5h", H5), "seven_day": ("weekly", WEEK)}
     for k, v in data.items():
-        if not isinstance(v, dict) or v.get("utilization") is None:
+        if not isinstance(v, dict):
             continue
         if k in names:
             wk, ws = names[k]
@@ -61,7 +62,18 @@ def _fetch_claude(cred_path: str) -> list[Sample]:
             label = f"Claude · {wk}"
         else:
             continue
-        out.append(Sample("claude", wk, label, float(v["utilization"]), parse_time(v.get("resets_at"), now), ws, now))
+        deadline = parse_time(v.get("resets_at"), now, absolute_only=True)
+        raw = v.get("utilization")
+        try:
+            used = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            used = math.nan
+        if isinstance(raw, bool) or not math.isfinite(used) or not 0 <= used <= 100:
+            if k in names and deadline and deadline > now:
+                out.append(Sample("claude-reset", wk, label, 0, deadline, ws, now))
+            continue
+        out.append(Sample("claude", wk, label, used, deadline, ws, now,
+                          cancel_deadline=used == 0 and "resets_at" in v and v["resets_at"] is None))
     return out
 
 

@@ -271,9 +271,9 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         samples = db.since(0)
         one, = samples["codex", "local-session:5h"]
         self.assertEqual((one.ts, one.resets_at), (observed, observed+600))
-        expired, = samples["codex", "local-session:weekly"]
-        self.assertIsNone(expired.resets_at)
-        db.configure_watch({"source:5h", "test"}, observed)
+        self.assertNotIn(("codex", "local-session:weekly"), samples)
+        self.assertIn("当前额度未知", self.event.send.call_args.args[0])
+        db.configure_watch({"source:5h", "target:codex:test"}, observed)
         db.queue_due_resets({"5h"}, {"test"}, observed+700)
         self.assertEqual(db.pending_resets(), [])
 
@@ -281,6 +281,8 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         db.queue_due_resets({"5h"}, {"test"}, observed+700)
         self.bot.context = Mock(send_message=AsyncMock(return_value=True))
         self.bot._reset_targets = {"test"}
+        self.bot._reset_windows = {"5h"}
+        self.bot._codex.configured_accounts = Mock(return_value={"online"})
         await self.bot._push_resets()
         await self.bot._push_resets()
         self.bot.context.send_message.assert_awaited_once()
@@ -299,7 +301,8 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         bot = self.bot
         module = type(bot).__module__
         source = "codex-resets.com"
-        bot._reset_targets = {"chat"}
+        bot._announcements = "push"
+        bot._announcement_targets = {"chat"}
         now = datetime(2026, 12, 26, tzinfo=timezone.utc).timestamp()
         bot.store.configure_watch({"source:" + source, "chat"}, now)
         previous = {"reset_type": "regular", "announced_at": "2026-12-25T22:49:48Z",
@@ -324,7 +327,8 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             for offset, count in [(0, 1), (60, 1), (86400, 1), (86800, 2), (86900, 2)]:
                 clock.return_value = now + offset
                 with self.assertRaises(StopAsyncIteration):
-                    await bot._reset_loop({source})
+                    await bot._announcement_loop({source})
+                await bot._push_resets()
                 self.assertEqual(bot.context.send_message.await_count, count)
         preview, confirmation = [call.args[1] for call in bot.context.send_message.await_args_list]
         self.assertIn("计划重置预告", preview)
@@ -344,8 +348,12 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 "source": {"type": "x_post", "url": "https://x.com/example/status/456"}}
         events = parse_status({"data": {"scheduled_reset": plan}})
         db.record_events(events, {"chat"}, now, status_source=source)
-        self.bot._reset_targets = {"chat"}
+        self.bot._announcements = "push"
+        self.bot._announcement_targets = {"chat"}
         self.bot.context = Mock(send_message=AsyncMock(return_value=False))
+        await self.bot._push_resets()
+        self.bot.context.send_message.assert_not_awaited()
+        self.bot._verified_sources.add(source)
         await self.bot._push_resets()
         self.bot.context.send_message.assert_awaited_once()
         db.record_events(events, {"chat"}, now, status_source=source)
@@ -437,6 +445,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(bot.terminate)
         self.addCleanup(bot.store.db.close)
         self.assertIsNotNone(bot._reset_task)
+        bot._codex.configured_accounts = Mock(return_value={"account"})
 
         bot.store.add([
             agy.Sample("claude", "5h", "", 30, now - 60, agy.H5, now - 100),
@@ -457,13 +466,13 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             chain.return_value.message.side_effect = lambda text: text
             for _ in range(2):
                 with self.assertRaises(StopAsyncIteration):
-                    await bot._reset_loop(set())
+                    await bot._reset_loop()
         calls = bot.context.send_message.await_args_list
         self.assertCountEqual([call.args[0] for call in calls], [group, private, group, private, codex_target])
         for call in calls:
             target, message = call.args
             if target == codex_target:
-                self.assertIn("Codex 每周额度已重置", message)
+                self.assertIn("Codex 每周额度已到预计重置时间", message)
             else:
                 self.assertIn("Claude Code", message)
                 self.assertIn("UTC+8", message)
@@ -480,4 +489,6 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.event.get_platform_name.return_value = "aiocqhttp"
         self.assertFalse(self.bot._check_access(self.event)[0])
         self.bot.config["access"]["gate_enabled"] = False
+        self.assertFalse(self.bot._check_access(self.event)[0])
+        self.bot.config["access"]["whitelist_source"] = "off"
         self.assertEqual(self.bot._check_access(self.event), (True, "gate_disabled"))

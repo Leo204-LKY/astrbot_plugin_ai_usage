@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from .pace import is_idle
+
 H5 = 5 * 3600
 WEEK = 7 * 86400
 WIN_NAMES = {"5h": "5小时", "weekly": "每周"}
@@ -35,6 +37,8 @@ class Sample:
     window_sec: int
     ts: float = field(default_factory=time.time)
     quota_multiplier: float | None = None  # 相对于同一额度池基准套餐的周额度倍率
+    cancel_deadline: bool = False  # 只有明确取消或空闲才撤销未来计划
+    single_bucket: bool = False  # 聚合前已确认只有一个额度池
 
 
 # ---------------------------------------------------------------- 工具函数
@@ -262,7 +266,7 @@ async def run_agy(cmd: str, timeout: float = 90, cwd: str | None = None) -> str:
 
 
 def parse_agy_command_data(obj, now: float | None = None, *, reminder_samples: dict[str, Sample] | None = None,
-                           account: str = "") -> list[Sample]:
+                           account: str = "", pools: set | None = None) -> list[Sample]:
     """agy 1.5+ 的 `agy -p /usage --output-format json`：
     command.data.groups[].buckets[] = {id, name, window: "5h"|"weekly", remaining_fraction, reset_time}"""
     now = time.time() if now is None else now
@@ -272,6 +276,8 @@ def parse_agy_command_data(obj, now: float | None = None, *, reminder_samples: d
             return []
         data = data.get(field)
     out: dict[str, Sample] = {}
+    if pools is None:
+        pools = set()
     for g in data if isinstance(data, list) else []:
         if not isinstance(g, dict) or not isinstance(g.get("buckets"), list):
             continue
@@ -280,26 +286,39 @@ def parse_agy_command_data(obj, now: float | None = None, *, reminder_samples: d
             if not isinstance(b, dict):
                 continue
             frac = _number(b.get("remaining_fraction"))
-            if frac is None:  # 没有 remaining_fraction 时不能当作用完
-                continue
             resets_at = parse_time(b.get("reset_time"), now)
             win = str(b.get("window") or "").lower()
             bucket_id = b.get("id")
+            if gkey == "gemini" and win == "weekly":
+                pools.add((str(g.get("id") or gname), str(bucket_id or "")))
             if (reminder_samples is not None and win in WIN_NAMES and gkey in ("gemini", "claude-gpt")
                     and isinstance(bucket_id, str) and bucket_id.strip()):
                 group_id = str(g.get("id") or g.get("name") or gkey)
                 bucket = json.dumps([group_id, bucket_id], ensure_ascii=False)
                 key = f"{win}:{account}:{bucket}"
                 deadline = parse_time(b.get("reset_time"), now, absolute_only=True)
-                reminder_samples[key] = Sample("antigravity-reset", key, gname, 0, deadline,
-                                               H5 if win == "5h" else WEEK, now)
+                duration = H5 if win == "5h" else WEEK
+                if deadline is not None or (frac == 1 and "reset_time" in b and b["reset_time"] is None):
+                    item = Sample("antigravity-reset", key, gname, 0, deadline, duration, now)
+                    if frac is not None:
+                        item.used_pct = (1 - frac) * 100
+                        if deadline is None or (deadline > now and is_idle([item], now)):
+                            item.cancel_deadline = True
+                            item.resets_at = None
+                    reminder_samples[key] = item
+            if frac is None:  # 明确的重置时间仍可用于提醒，但不虚构用量
+                continue
             if win not in ("5h", "weekly"):
                 win, _ = _window_kind(f"{b.get('id', '')} {b.get('name', '')}", resets_at, now)
+            if gkey == "gemini" and win == "weekly":
+                pools.add((str(g.get("id") or gname), str(bucket_id or "")))
             wsec = H5 if win == "5h" else WEEK
             used = max(0.0, min(100.0, (1 - frac) * 100))
             key = f"{gkey}:{win}"
             if key not in out or used > out[key].used_pct:
                 out[key] = Sample("antigravity", key, f"{gname} · {WIN_NAMES[win]}", used, resets_at, wsec, now)
+    if "gemini:weekly" in out and len(pools) == 1:
+        out["gemini:weekly"].single_bucket = bool(next(iter(pools))[1].strip())
     return list(out.values())
 
 
@@ -318,9 +337,13 @@ def parse_agy_output(text: str, now: float | None = None, *, reminder_samples: d
                     pass
     # 流式输出可能分批推送窗口。同一窗口以最后一帧为准。
     latest = {}
+    pools = set()
     for obj in objs:
-        for sample in parse_agy_command_data(obj, now, reminder_samples=reminder_samples, account=account):
+        for sample in parse_agy_command_data(obj, now, reminder_samples=reminder_samples, account=account,
+                                             pools=pools):
             latest[sample.window] = sample
+    if len(pools) != 1 and "gemini:weekly" in latest:
+        latest["gemini:weekly"].single_bucket = False
     if latest:
         return list(latest.values())
     samples = parse_antigravity(objs, now)
@@ -345,26 +368,33 @@ def parse_agy_output(text: str, now: float | None = None, *, reminder_samples: d
     return samples
 
 
+def _scrub_log(raw: str) -> str:
+    """保留额度字段，遮盖常见登录字段、授权头和邮箱。"""
+    raw = re.sub(r'(?i)("(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|authorization|'
+                 r'api[_-]?key|cookie|password|secret|account[_-]?id)"\s*:\s*)"(?:\\.|[^"\\])*"',
+                 r'\1"[已隐藏]"', raw)
+    raw = re.sub(r'(?i)\bbearer\s+[^\s",]+', 'Bearer [已隐藏]', raw)
+    return re.sub(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', '[邮箱已隐藏]', raw)
+
+
 def save_raw_log(log_dir: str, raw: str, now: float, keep_days: float = 30):
     """把 agy 原始输出按天追加到 log_dir/agy-YYYY-MM-DD.jsonl，供事后分析重置行为；超过 keep_days 的文件删掉。"""
     os.makedirs(log_dir, exist_ok=True)
     day = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     with open(os.path.join(log_dir, f"agy-{day}.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": now, "time": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
-                            "raw": raw}, ensure_ascii=False) + "\n")
+                            "raw": _scrub_log(raw)}, ensure_ascii=False) + "\n")
+    clean_raw_logs(log_dir, now, keep_days)
+
+
+def clean_raw_logs(log_dir: str, now: float, keep_days: float):
+    if not os.path.isdir(log_dir) or os.path.islink(log_dir):
+        return
     for name in os.listdir(log_dir):
         fp = os.path.join(log_dir, name)
-        if name.startswith("agy-") and name.endswith(".jsonl") and now - os.path.getmtime(fp) > keep_days * 86400:
+        if (re.fullmatch(r"agy-\d{4}-\d{2}-\d{2}\.jsonl", name) and not os.path.islink(fp)
+                and os.path.isfile(fp) and now - os.path.getmtime(fp) > keep_days * 86400):
             os.remove(fp)
-
-
-def _drop_expired_reset(samples: list[Sample], now: float) -> list[Sample]:
-    """reset_time 已经过去：说明旧周期结束、新周期还没开始计时（例如用完后一直没再用），
-    不能再拿它算理论用量和倒计时，置空交给分析层按“未开始”处理。用量保持接口原值。"""
-    for s in samples:
-        if s.resets_at is not None and s.resets_at <= now:
-            s.resets_at = None
-    return samples
 
 
 async def collect_antigravity(cmd: str, timeout: float = 90, cwd: str | None = None,
@@ -377,10 +407,11 @@ async def collect_antigravity(cmd: str, timeout: float = 90, cwd: str | None = N
             save_raw_log(raw_log_dir, raw, now, raw_log_days)
         except OSError:
             pass  # 日志写失败不影响采集
-    samples = _drop_expired_reset(
-        parse_agy_output(raw, now, reminder_samples=reminder_samples, account=account), now
-    )
-    if not samples:
+    samples = parse_agy_output(raw, now, reminder_samples=reminder_samples, account=account)
+    for sample in samples:
+        if sample.resets_at and sample.resets_at <= now and sample.used_pct == 0:
+            sample.resets_at = None
+    if not samples and not reminder_samples:
         raise PublicError("agy 输出中没有找到额度数据")
     return samples
 
@@ -425,7 +456,9 @@ def _fetch_codex(codex_home: str) -> list[Sample]:
     files.sort(reverse=True)
     now = time.time()
     latest = []
-    for modified, fp in files[:5]:
+    for index, (modified, fp) in enumerate(files[:50]):
+        if index >= 5 and latest:
+            break
         # 日志追加顺序与文件修改顺序可能不同，按事件时间比较各文件最后一条有效记录。
         for line in _rate_limit_lines(fp):
             try:
@@ -451,13 +484,13 @@ def _fetch_codex(codex_home: str) -> list[Sample]:
                     continue
                 minutes = _number(v.get("window_minutes"))
                 wsec = int(minutes) * 60 if minutes and minutes >= 1 else (H5 if slot == "primary" else WEEK)
-                wk = "5h" if wsec <= H5 else "weekly"
+                if wsec not in (H5, WEEK):
+                    continue
+                wk = "5h" if wsec == H5 else "weekly"
                 resets_at = parse_time(v.get("resets_at"), observed)
                 after = _number(v.get("resets_in_seconds"))
                 if resets_at is None and after is not None:
                     resets_at = observed + after
-                if resets_at is not None and resets_at <= now:
-                    used, resets_at = 0.0, None
                 out.append(Sample("codex", wk, f"Codex · {WIN_NAMES[wk]}", used, resets_at, wsec, observed))
             if out:
                 if not latest or observed > latest[0].ts:
