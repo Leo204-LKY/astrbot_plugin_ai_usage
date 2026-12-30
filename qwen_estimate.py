@@ -51,7 +51,7 @@ def estimate(
     credits = plan.get("remaining")
     if credits is None or credits <= 0:
         return None
-    if not pricing or pricing.get("input") is None:
+    if not pricing or pricing.get("input") is None or pricing.get("output") is None:
         return {"missing": "pricing", "credits": credits, "model": pricing.get("model") or ""}
 
     money = credits * CREDIT_TO_CNY

@@ -203,7 +203,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
 
         result = await collect_at(now - 120, {"individual": individual})
         self.assertIsNone(result["monthly_reset_at"])
-        self.assertIsNotNone(qw.cycle_window(result)[1])
+        self.assertIsNone(qw.cycle_window(result)[1])
         result = await collect_at(now - 100, {"individual": {
             **individual, "tiers": individual["tiers"] + [{"windowType": "MONTHLY", "resetAt": deadline}],
         }})

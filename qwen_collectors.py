@@ -6,7 +6,8 @@ qianwen CLI（OAuth 2.0 设备码登录，凭据由 CLI 自己存进系统钥匙
 
     qianwen usage summary --period <p> --format json
     qianwen subscription tokenplan status --format json
-    qianwen billing limit --format json
+    qianwen subscription tokenplan list --format json
+    qianwen models info <model> --format json
 
 不依赖 AstrBot，可单独跑自检。
 """
@@ -15,12 +16,13 @@ from __future__ import annotations
 import asyncio
 import calendar
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .agy_collectors import Sample, parse_time
 
@@ -197,11 +199,12 @@ async def fetch_json(cmd: str, args: list[str], timeout: float = 60, node_dir: s
 
 
 def _num(v):
-    if v is None or v == "":
+    if v is None or v == "" or isinstance(v, bool):
         return None
     try:
-        return float(v)
-    except (TypeError, ValueError):
+        n = float(v)
+        return n if math.isfinite(n) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -327,6 +330,26 @@ def normalize_tokenplan(obj: dict) -> dict:
                     "reset_at": t.get("resetAt") or "",
                 }
             )
+        # 提醒、文字和曲线共用同一个月度时间，不能直接取第一个档位。
+        raw = mc.get("resetTime")
+        deadline = parse_time(raw, absolute_only=True)
+        if deadline is None:
+            dates = {parse_time(t["reset_at"], absolute_only=True): t["reset_at"] for t in tiers
+                     if str(t["window"]).strip().lower() in ("month", "monthly")}
+            dates.pop(None, None)
+            if len(dates) == 1:
+                deadline, raw = dates.popitem()
+        reset_date = ""
+        if deadline is not None:
+            # 保留原始时区，避免在 UTC 午夜附近错减一个日历月。
+            stamp = _parse_iso(raw)
+            if stamp and stamp.tzinfo:
+                reset_date = stamp.isoformat()
+            else:
+                try:
+                    reset_date = datetime.fromtimestamp(deadline, timezone.utc).isoformat()
+                except (ValueError, OverflowError, OSError):
+                    deadline = None
         return {
             "edition": e.get("edition") or "",
             "status": e.get("status") or "",
@@ -340,8 +363,8 @@ def normalize_tokenplan(obj: dict) -> dict:
             "auto_renew": auto_enabled,
             "used_pct": _num(mc.get("usedPct")),
             "remaining_pct": _num(mc.get("remainingPct")),
-            "reset_time": mc.get("resetTime") or (tiers[0]["reset_at"] if tiers else ""),
-            "monthly_reset_time": mc.get("resetTime"),
+            "reset_time": reset_date,
+            "monthly_reset_time": deadline,
             "total": _num(stotal.get("totalValue")),
             "remaining": _num(stotal.get("surplusValue")),
             "seats": _int(stotal.get("seats")) or 0,
@@ -402,13 +425,18 @@ def normalize_planlist(obj: dict) -> dict:
     if not indiv:
         return {}
     cur = indiv.get("currentPlanDetails") if isinstance(indiv.get("currentPlanDetails"), dict) else {}
+    if str(cur.get("quotaWindowType") or cur.get("windowType") or "").strip().lower() not in ("", "month", "monthly"):
+        # 套餐总额可从下方的月档提取，其他周期的用量百分比不能用于月度记录。
+        cur = {}
     tier = str(indiv.get("currentPlan") or "")
     total_credits = None
     for p in indiv.get("plans") or []:
         if not isinstance(p, dict) or p.get("tier") != tier:
             continue
-        for w in p.get("quotaWindows") or []:
-            if isinstance(w, dict) and w.get("totalCredits") is not None:
+        windows = [w for w in p.get("quotaWindows") or [] if isinstance(w, dict)]
+        for w in windows:
+            kind = str(w.get("windowType") or w.get("quotaWindowType") or "").lower()
+            if kind in ("month", "monthly") or (not kind and len(windows) == 1):
                 total_credits = _num(w.get("totalCredits"))
                 break
         break
@@ -432,7 +460,12 @@ def normalize_pricing(obj: dict) -> dict:
         obj = obj["data"]
     pricing = obj.get("pricing") if isinstance(obj.get("pricing"), dict) else {}
     tiers = pricing.get("tiers") or []
-    t = tiers[0] if tiers and isinstance(tiers[0], dict) else {}
+    if not isinstance(tiers, list) or not tiers or not isinstance(tiers[0], dict):
+        return {}
+    t = tiers[0]
+    unit = t.get("unit") or pricing.get("unit") or "CNY/1M tokens"
+    if re.sub(r"\s+", "", str(unit)).lower() not in ("cny/1mtokens", "cny/1mtoken"):
+        return {}
     out = {
         "model": obj.get("id") or "",
         "label": t.get("label") or "",
@@ -440,7 +473,7 @@ def normalize_pricing(obj: dict) -> dict:
         "output": _num(t.get("output")),
         "cache_read": _num(t.get("cache_read")),
         "cache_creation": _num(t.get("cache_creation")),
-        "unit": t.get("unit") or "CNY/1M tokens",
+        "unit": unit,
     }
     if out["input"] is None and out["output"] is None:
         return {}
@@ -483,13 +516,18 @@ def _shift_months(dt: datetime, months: int) -> datetime:
 def cycle_window(result: dict) -> tuple[float | None, float | None]:
     """qwen 的额度周期 = Token Plan 月度窗口，返回 (周期起点, 周期终点) epoch 秒。
 
-    终点取 monthlyCredits.resetTime（下次重置时刻，CLI 只给这一个锚点）；
+    个人版仅取明确的月度日期，旧版允许使用已经确认是月度长度的订阅周期。
     起点 = 终点往前推一个日历月，且不会早于订阅开始时间。
     拿不到重置时刻就返回 (None, None)，曲线上按“没有周期”处理。
     """
     plan = (result or {}).get("plan") or {}
-    end_dt = _parse_iso(plan.get("reset_date")) or _parse_iso((plan.get("period") or {}).get("end"))
-    if end_dt is None:
+    end_dt = _parse_iso(plan.get("reset_date"))
+    if end_dt is None and plan.get("edition") != "individual":
+        period = plan.get("period") or {}
+        start_dt, candidate = _parse_iso(period.get("start")), _parse_iso(period.get("end"))
+        if start_dt and candidate and 27 <= (candidate.timestamp() - start_dt.timestamp()) / 86400 <= 32:
+            return start_dt.timestamp(), candidate.timestamp()
+    if end_dt is None or end_dt.year <= 1:
         return None, None
     start = _shift_months(end_dt, -1).timestamp()
     pstart = _parse_iso((plan.get("period") or {}).get("start"))
@@ -514,7 +552,7 @@ def quota_sample(result: dict, now: float | None = None) -> Sample | None:
     if used is None:
         return None
     _start, end = cycle_window(result)
-    if not end:
+    if not end or _start is None or not _start <= now < end:
         return None
     ws = max(60.0, end - _start)
     return Sample("qwen", QWEN_WINDOW, QWEN_LABEL,
@@ -527,7 +565,9 @@ def quota_sample(result: dict, now: float | None = None) -> Sample | None:
 def _diag_notes(*payloads) -> list[str]:
     notes = []
     for p in payloads:
-        for d in (p or {}).get("diagnostics") or []:
+        if not isinstance(p, dict) or not isinstance(p.get("diagnostics"), list):
+            continue
+        for d in p["diagnostics"]:
             if not isinstance(d, dict):
                 continue
             # CLI 诊断内容可能包含请求地址、凭据或本机路径。
@@ -544,10 +584,13 @@ async def collect(
     period: str = "month",
     node_dir: str = "",
     model_id: str = "qwen4-max",
+    reminder_only: bool = False,
+    background: bool = False,
+    pricing_cache: dict | None = None,
 ) -> dict:
     """跑一遍 CLI，返回给 report 用的结果字典。
 
-    只取额度相关的三样：Token Plan 状态 / 档位额度表 / 模型刊例价（预估 token 用）。
+    仅提醒时只请求套餐状态。后台采样省略刊例价，手动查询按模型缓存价格。
     免费额度、按量付费、按量限额都已按需精简掉，不再查询。
     任意一条失败都不影响其它条，失败原因收进 errors。
     """
@@ -560,6 +603,14 @@ async def collect(
         "pricing": ["models", "info", str(model_id or "qwen4-max"), "--format", "json"],
     }
 
+    cached_at, cached_price = (pricing_cache or {}).get(model_id, (0, {}))
+    if time.monotonic() - cached_at >= 6 * 3600:
+        cached_price = {}
+    if reminder_only:
+        jobs = {"tokenplan": jobs["tokenplan"]}
+    elif background or cached_price:
+        # 定时采样不需要模型价格。档位包含实时百分比，不能长期缓存。
+        del jobs["pricing"]
     names = list(jobs)
     raw = await asyncio.gather(
         *[fetch_json(cli, jobs[n], timeout, node_dir=node_dir) for n in names], return_exceptions=True
@@ -594,10 +645,21 @@ async def collect(
     if missing_cli and not sections:
         return result
 
-    summary = normalize_summary(sections["summary"]) if "summary" in sections else None
-    tp = normalize_tokenplan(sections["tokenplan"]) if "tokenplan" in sections else None
-    planlist = normalize_planlist(sections["planlist"]) if "planlist" in sections else {}
-    pricing = normalize_pricing(sections["pricing"]) if "pricing" in sections else {}
+    def normalize(name, parser):
+        if name not in sections:
+            return {}
+        try:
+            return parser(sections[name])
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
+            errors.append(f"{_label(name)}数据格式异常")
+            return {}
+
+    summary = normalize("summary", normalize_summary)
+    tp = normalize("tokenplan", normalize_tokenplan)
+    planlist = normalize("planlist", normalize_planlist)
+    pricing = normalize("pricing", normalize_pricing) or cached_price
+    if pricing_cache is not None and "pricing" in sections and all(pricing.get(k) is not None for k in ("input", "output")):
+        pricing_cache[model_id] = time.monotonic(), pricing
     if pricing:
         result["pricing"] = pricing
 
@@ -608,33 +670,39 @@ async def collect(
     legacy = (tp or {}).get("legacy") or {}
 
     if indiv or team or legacy:
-        # 与图表的订阅日期回退分开。明确的空值用于清除上一条提醒计划。
+        # 日期缺失时保留旧计划，只有明确失效时才取消。
         result["monthly_reset_at"] = None
-        if str(indiv.get("status") or "").lower() == "active":
-            deadline = parse_time(indiv.get("monthly_reset_time"), absolute_only=True)
-            if deadline is None:
-                dates = {parse_time(tier["reset_at"], absolute_only=True) for tier in indiv["tiers"]
-                         if str(tier["window"]).strip().lower() in ("month", "monthly")}
-                dates.discard(None)
-                if len(dates) == 1:
-                    deadline = dates.pop()
-            result["monthly_reset_at"] = deadline
+        state = str(indiv.get("status") or "").lower()
+        if state == "active":
+            deadline = indiv["monthly_reset_time"]
+            expiry = parse_time(indiv["period"].get("end"), absolute_only=True)
+            if (indiv.get("auto_renew") is False and expiry and deadline and deadline >= expiry):
+                result["cancel_monthly_reset"] = True
+                if deadline > expiry:
+                    indiv["reset_time"] = ""
+            else:
+                result["monthly_reset_at"] = deadline
+        elif state in ("not_subscribed", "inactive", "expired", "suspended") or (not indiv and (team or legacy)):
+            result["cancel_monthly_reset"] = True
 
-    if indiv and str(indiv.get("status") or "").lower() not in ("not_subscribed", ""):
-        # —— 个人版：优先。绝对额度靠 planlist 的档位总额 × 剩余百分比算 ——
+    list_only = not (indiv or team or legacy) and any(
+        planlist.get(k) is not None for k in ("used_pct", "remaining_pct"))
+    if list_only or (indiv and str(indiv.get("status") or "").lower() not in ("not_subscribed", "")):
+        # 同一次响应的已用和剩余必须互补，不能混用两个时间点的百分比。
         total = planlist.get("total_credits")
-        remaining_pct = planlist.get("remaining_pct")
-        if remaining_pct is None:
-            remaining_pct = indiv.get("remaining_pct")
-        used_pct = planlist.get("used_pct")
-        if used_pct is None:
-            used_pct = indiv.get("used_pct")
-        if used_pct is None and remaining_pct is not None:
-            used_pct = 100 - remaining_pct
+        used_pct = remaining_pct = None
+        for data in (planlist, indiv):
+            used, left = data.get("used_pct"), data.get("remaining_pct")
+            if used is not None and 0 <= used <= 100:
+                used_pct, remaining_pct = used, 100 - used
+                break
+            if left is not None and 0 <= left <= 100:
+                used_pct, remaining_pct = 100 - left, left
+                break
         remaining = None
         if total is not None and remaining_pct is not None:
             remaining = total * remaining_pct / 100.0
-        tier_name = (planlist.get("tier") or indiv.get("tier") or "").strip()
+        tier_name = str(planlist.get("tier") or indiv.get("tier") or "").strip()
         plan.update(
             {
                 "edition": "individual",
@@ -702,13 +770,16 @@ async def collect(
         # summary 的 addon / 绝对额度只在个人版算不出来时兜底
         if plan.get("total") is None and stp.get("total") is not None:
             plan["total"] = stp["total"]
-        if plan.get("remaining") is None and stp.get("remaining") is not None:
+        if plan.get("edition") == "individual" and plan.get("used_pct") is not None:
+            if plan.get("total") is not None:
+                plan["remaining"] = plan["total"] * (100 - plan["used_pct"]) / 100
+        elif plan.get("remaining") is None and stp.get("remaining") is not None:
             plan["remaining"] = stp["remaining"]
         if stp.get("addon") is not None:
             plan["addon"] = stp["addon"]
-        if stp.get("reset_date") and not plan.get("reset_date"):
+        if plan.get("edition") != "individual" and stp.get("reset_date") and not plan.get("reset_date"):
             plan["reset_date"] = stp["reset_date"]
-        if not plan.get("period"):
+        if plan.get("edition") != "individual" and not plan.get("period"):
             plan["period"] = {
                 "start": summary["period"].get("from") or "",
                 "end": summary["period"].get("to") or "",

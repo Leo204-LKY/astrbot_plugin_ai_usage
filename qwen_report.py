@@ -14,6 +14,7 @@ import time
 from datetime import datetime, timezone
 
 from . import qwen_estimate as est_mod
+from .agy_collectors import parse_time
 from . import pace as pace_mod
 
 
@@ -32,6 +33,12 @@ def _fmt_ts(ts: float, tz) -> str:
 
 def _fmt_iso(s, tz) -> str:
     """把 CLI 给的 ISO 时间（2026-12-11T00:00:00.000+08:00）压成 2026-12-11 00:00。"""
+    stamp = parse_time(s, absolute_only=True)
+    if stamp is not None:
+        try:
+            return _fmt_ts(stamp, tz)
+        except (ValueError, OverflowError, OSError):
+            return "时间未知"
     s = str(s or "").strip()
     if not s:
         return ""
@@ -189,6 +196,12 @@ def _days_left(raw, tz, now: float | None = None) -> int | None:
     return max(1, int(math.ceil(sec / 86400.0)))
 
 
+def _status_label(plan: dict) -> str:
+    status = str(plan.get("status") or "")
+    return {"active": "生效中", "expired": "已到期", "not_subscribed": "未订阅",
+            "inactive": "未生效", "suspended": "已暂停"}.get(status.lower(), status)
+
+
 def _limit_hint(plan: dict, tz=None, now: float | None = None) -> str:
     """周期结束/重置/到期的措辞，严格按 autoRenew 的三种状态分情况。
 
@@ -203,15 +216,30 @@ def _limit_hint(plan: dict, tz=None, now: float | None = None) -> str:
     if sub_days is None:
         sub_days = _days_left(end_raw, tz, now)  # 订阅周期没给天数就按周期终点自己算
     sub_tail = f"（剩 {sub_days} 天）" if sub_days is not None else ""
+    reset_ts = parse_time(plan.get("reset_date"), absolute_only=True)
+    end_ts = parse_time(end_raw, absolute_only=True)
+    if auto is not True and end_raw and (plan.get("reset_date") == end_raw or
+                                       (end_ts and reset_ts and reset_ts >= end_ts)):
+        return f"订阅到期：{end}{sub_tail}" if auto is False else f"周期结束：{end}{sub_tail}（续费状态未知）"
+    if plan.get("edition") == "individual" and plan.get("reset_date"):
+        reset = plan["reset_date"]
+        date = _fmt_iso(reset, tz) if tz else reset
+        days = _days_left(reset, tz, now)
+        extra = f"（剩 {days} 天）" if days is not None else ""
+        if auto is False and end:
+            extra += f" · 订阅到期 {end}（自动续费已关）"
+        return f"月度重置：{date}{extra}"
+    if auto is True and plan.get("edition") == "individual":
+        return f"订阅到期：{end}{sub_tail}" if end else ""
     if auto is True:
         raw = ""
         for g in plan.get("groups") or []:
             if g.get("flush"):
                 raw = g["flush"]
                 break
-        raw = raw or plan.get("reset_date") or end_raw
+        raw = raw or plan.get("reset_date")
         if not raw:
-            return ""
+            return f"周期结束：{end}{sub_tail}" if end else ""
         flush = _fmt_iso(raw, tz) if tz else raw
         days = _days_left(raw, tz, now)
         tail = f"（剩 {days} 天）" if days is not None else ""
@@ -268,7 +296,7 @@ def render(
             elif rem_val is not None:
                 lines.append(f"剩余 {_fmt_credits(rem_val)} {unit}")
             else:
-                lines.append(f"状态：{plan.get('status') or '额度未知'}")
+                lines.append(f"状态：{_status_label(plan) or '额度未知'}")
         if errors:
             lines.append(f"⚠️ {'；'.join(errors)}")
         return "\n".join(lines)
@@ -280,21 +308,25 @@ def render(
         lines.append("额度：没查到数据")
     else:
         name = plan.get("plan_name") or plan.get("product") or "Token Plan"
-        status = plan.get("status") or ""
+        status = _status_label(plan)
         if plan.get("subscribed") is False:
             lines.append(f"套餐：{name}")
             lines.append("状态：当前账号没有订阅 Token Plan")
-        elif plan.get("total") is None and plan.get("remaining") is None:
+        elif plan.get("total") is None and plan.get("remaining") is None and _remaining_pct(plan) is None:
             lines.append(f"套餐：{name}")
-            lines.append(f"状态：{status or '未知'}（这条数据 CLI 没给额度数字）")
+            lines.append(f"状态：{status or '未知'}（暂未获取到额度）")
+            hint = _limit_hint(plan, tz, now)
+            if hint:
+                lines.append(hint)
         else:
             lines.append(f"套餐：{name}")
             if status:
                 lines.append(f"状态：{status}")
             unit = plan.get("unit") or "Credits"
-            lines.append(
-                f"额度：{_fmt_credits(plan.get('remaining'))} / {_fmt_credits(plan.get('total'))} {unit}"
-            )
+            if plan.get("remaining") is not None or plan.get("total") is not None:
+                lines.append(
+                    f"额度：{_fmt_credits(plan.get('remaining'))} / {_fmt_credits(plan.get('total'))} {unit}"
+                )
             rem = _remaining_pct(plan)
             used = _used_pct(plan)
             if rem is not None:
@@ -450,11 +482,11 @@ def _card_blocks(result: dict, now: float, tz, cfg: dict | None = None) -> list[
             blocks.append(("big", credit_text))
         blocks.append(("bar", rem, credit_text if has_credit else ""))
     else:
-        blocks.append(("big", plan.get("status") or "额度未知"))
+        blocks.append(("big", _status_label(plan) or "额度未知"))
 
     kv = []
     if plan.get("status"):
-        kv.append(("状态", plan.get("status")))
+        kv.append(("状态", _status_label(plan)))
     hint = _limit_hint(plan, tz, now)
     if hint:
         kv.append(("周期", hint))
@@ -517,7 +549,11 @@ def _curve_spec(result: dict, series: list, now: float, tz) -> "pace_mod.PanelSp
     lines = [head]
     if cur.resets_at:
         d = datetime.fromtimestamp(cur.resets_at, tz)
-        lines.append(f"重置  {d:%m-%d %H:%M}  ·  {pace_mod.fmt_dur(cur.resets_at - now)}后"
+        end = parse_time((plan.get("period") or {}).get("end"), absolute_only=True)
+        action = "重置"
+        if plan.get("auto_renew") is not True and end and cur.resets_at >= end:
+            action = "到期" if plan.get("auto_renew") is False else "周期结束"
+        lines.append(f"{action}  {d:%m-%d %H:%M}  ·  {pace_mod.fmt_dur(cur.resets_at - now)}后"
                      f"  ·  周期 {cur.window_sec / 86400:.0f} 天")
     return pace_mod.PanelSpec(
         title="Qwen Token Plan · 月度额度",
