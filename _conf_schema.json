@@ -5,28 +5,28 @@
     "collapsed": false,
     "items": {
       "require_command_prefix": {
-        "description": "防止聊天时误触查询",
+        "description": "指令防误触",
         "type": "bool",
         "default": true,
-        "hint": "只响应带 /、／、! 前缀或通过 @、引用唤醒的指令。直接发 qwen 不触发。"
+        "hint": "开启后，指令需带 /、／ 或 ! 前缀，也可通过 @ 或引用唤醒。直接发送 qwen 等关键词不会触发查询。"
       },
       "enable_image_card": {
-        "description": "查询时附带额度图卡",
+        "description": "额度图卡",
         "type": "bool",
         "default": true,
-        "hint": "关闭后发送完整文字，不改变历史记录与提醒设置。"
+        "hint": "开启后，查询结果附带图卡。关闭后发送完整文字摘要，历史记录和重置提醒不受影响。"
       },
       "timezone": {
-        "description": "报告和提醒使用的时区",
+        "description": "显示时区",
         "type": "string",
         "default": "Asia/Shanghai",
-        "hint": "默认北京时间，也可填 Asia/Tokyo 或 UTC。"
+        "hint": "用于查询结果和提醒消息中的时间。默认 Asia/Shanghai（北京时间），也可填 Asia/Tokyo 或 UTC。"
       },
       "history_days": {
-        "description": "历史记录通常保留几天",
+        "description": "历史保留期（天）",
         "type": "int",
         "default": 0,
-        "hint": "0 沿用各平台策略，默认 30 天、千问 45 天。清理时额外保护当前和上一个有效周期。"
+        "hint": "填 0 沿用各平台的保留期。千问默认 45 天，其他平台默认 30 天。清理时额外保留当前周期和上一个有效周期。"
       },
       "schema_version": {
         "description": "配置版本",
@@ -42,10 +42,10 @@
     "collapsed": true,
     "items": {
       "whitelist_source": {
-        "description": "谁可以查询",
+        "description": "权限模式",
         "type": "string",
         "default": "inherit",
-        "hint": "inherit 允许管理员和白名单用户，custom 仅允许白名单用户，off 允许所有人。群内提醒对全群可见。",
+        "hint": "inherit 允许 AstrBot 管理员和插件白名单用户查询，custom 仅允许插件白名单用户查询，off 允许所有人查询。群内提醒对全群可见。",
         "options": [
           "inherit",
           "custom",
@@ -58,22 +58,22 @@
         ]
       },
       "admin_ids": {
-        "description": "允许私聊和群聊查询的用户",
+        "description": "查询白名单",
         "type": "list",
         "default": [],
-        "hint": "每行填一个平台名和用户 ID，如 telegram:123456789。仅授予查询权限。"
+        "hint": "列出的用户可在私聊和群聊中查询额度，不授予管理权限。每行填写一个平台名和用户 ID，例如 telegram:123456789。"
       },
       "deny_message": {
-        "description": "无权查询时回复什么",
+        "description": "无权限提示",
         "type": "string",
         "default": "",
-        "hint": "留空则不回复。"
+        "hint": "用户无权查询时发送的回复。留空则拦截查询，不发送提示。"
       },
       "whitelist_file": {
-        "description": "自定义白名单文件",
+        "description": "白名单文件",
         "type": "string",
         "default": "",
-        "hint": "留空使用插件数据目录的 work_whitelist.json。admins 可私聊和群聊，members 仅限群聊。"
+        "hint": "填写 JSON 文件路径，留空使用插件数据目录下的 work_whitelist.json。admins 可在私聊和群聊中查询，members 仅限群聊。"
       },
       "gate_enabled": {
         "description": "旧版兼容",
@@ -95,22 +95,22 @@
     "collapsed": true,
     "items": {
       "agy_enable": {
-        "description": "启用 Antigravity 账号额度",
+        "description": "启用额度监控",
         "type": "bool",
         "default": false,
-        "hint": "可分别控制指令查询、保存历史和个人提醒。"
+        "hint": "控制本平台的账号额度查询、历史记录和重置提醒。"
       },
       "query_enabled": {
-        "description": "允许用 /agy 查询额度",
+        "description": "指令查询",
         "type": "bool",
         "default": true,
-        "hint": "关闭后仍可定时记录或提醒。"
+        "hint": "允许通过 /agy 查询额度。关闭后仍可定时记录或自动提醒，但无法使用“仅查询时记录”模式。"
       },
       "record_mode": {
-        "description": "如何记录额度历史",
+        "description": "记录模式",
         "type": "string",
         "default": "scheduled",
-        "hint": "scheduled 定时记录，manual 仅查询时记录，off 不保存历史。只查余额选 off，只收提醒选 off 并开启提醒。manual 需要允许查询，每次重置后都要重新查询才能安排下一次。",
+        "hint": "scheduled 定时记录。manual 仅查询时记录，每次重置后需再次查询才能安排下次提醒。off 不保存历史，开启提醒后仍会定时更新重置时间。",
         "options": [
           "scheduled",
           "manual",
@@ -124,16 +124,16 @@
         "obvious_hint": true
       },
       "agy_interval_minutes": {
-        "description": "每隔几分钟更新一次",
+        "description": "更新间隔（分钟）",
         "type": "int",
         "default": 30,
-        "hint": "定时记录和只收提醒时生效。最短 5 分钟。"
+        "hint": "定时记录或仅接收自动提醒时，按此间隔在后台更新额度。默认 30 分钟，最短 5 分钟。手动查询不受此间隔限制。"
       },
       "reset_windows": {
-        "description": "哪些额度到点时提醒我",
+        "description": "重置提醒周期",
         "type": "list",
         "default": [],
-        "hint": "需要 agy 返回带 ID 和绝对重置时间的额度项。不选则关闭个人提醒。",
+        "hint": "可多选，留空关闭个人提醒。仅当 agy 返回额度项 ID 和明确的重置时间时才能安排提醒，单独的倒计时无法用于提醒。",
         "options": [
           "5h",
           "weekly"
@@ -145,10 +145,10 @@
         "render_type": "checkbox"
       },
       "agy_reset_targets": {
-        "description": "提醒发到哪个群或私聊",
+        "description": "提醒接收会话",
         "type": "list",
         "default": [],
-        "hint": "群内全员可见。不能选择会话时，由机器人管理员发送 /usage_status 获取完整标识，如 aiocqhttp:GroupMessage:123456789。",
+        "hint": "选择接收提醒的群聊或私聊，群内全员可见。管理员可在目标会话发送 /usage_status 获取完整标识。手动填写时每行一个，例如 aiocqhttp:GroupMessage:123456789。",
         "_special": "umo"
       },
       "advanced": {
@@ -157,39 +157,40 @@
         "collapsed": true,
         "items": {
           "agy_command": {
-            "description": "查询额度时执行的命令",
+            "description": "额度查询命令",
             "type": "string",
             "default": "agy -p /usage --output-format json",
-            "hint": "找不到 agy 时换成程序的完整路径，保留后面的参数。"
+            "hint": "填写完整的 agy 查询命令。若系统找不到 agy，可将程序名替换为完整路径，保留后续参数。"
           },
           "agy_timeout": {
-            "description": "等待命令返回的最长时间（秒）",
+            "description": "命令超时（秒）",
             "type": "int",
-            "default": 90
+            "default": 90,
+            "hint": "单次执行 agy 命令的最长等待时间，默认 90 秒。"
           },
           "agy_weekly_account": {
             "description": "账号别名",
             "type": "string",
             "default": "",
-            "hint": "切换账号时同步修改，区分周和 5 小时历史及提醒。换套餐时保留别名。"
+            "hint": "用于区分不同账号的 5 小时和每周额度历史及提醒。切换账号时请更换别名，同一账号更换套餐时保留原别名。"
           },
           "keep_raw_log": {
-            "description": "排查故障时保存原始输出",
+            "description": "保存排障日志",
             "type": "bool",
             "default": false,
-            "hint": "可能包含账号信息。不保存历史时也不会写入原始日志。"
+            "hint": "保存 agy 的查询输出，供排查采集异常。日志可能包含账号信息，建议仅在排障时开启。选择“不保存历史”时不会写入日志。"
           },
           "raw_log_days": {
-            "description": "排障日志保留几天",
+            "description": "日志保留期（天）",
             "type": "int",
             "default": 30,
-            "hint": "关闭写入后仍按保留期清理旧日志。"
+            "hint": "排障日志默认保留 30 天。关闭日志写入后，已有日志仍按此期限清理。"
           },
           "agy_weekly_multipliers": {
-            "description": "换套餐后折算历史周用量",
+            "description": "周额度倍率规则",
             "type": "text",
             "default": "",
-            "hint": "仅用于 Gemini 共享周额度，不确定请留空。每行填账号别名 | 生效时间 | 倍率，例如 my-agy | 2026-12-01T00:00:00+08:00 | 5。兼容旧 JSON。"
+            "hint": "更换套餐后按倍率折算历史周用量。仅适用于 Gemini 共享周额度，不确定时请留空。每行填写“账号别名 | 生效时间 | 倍率”，例如 my-agy | 2026-12-01T00:00:00+08:00 | 5。兼容旧版 JSON 数组。"
           }
         }
       },
@@ -267,22 +268,22 @@
     "collapsed": true,
     "items": {
       "enable_claude": {
-        "description": "启用 Claude Code 账号额度",
+        "description": "启用额度监控",
         "type": "bool",
         "default": false,
-        "hint": "可分别控制指令查询、保存历史和个人提醒。"
+        "hint": "控制本平台的账号额度查询、历史记录和重置提醒。"
       },
       "query_enabled": {
-        "description": "允许用 /claude 查询额度",
+        "description": "指令查询",
         "type": "bool",
         "default": true,
-        "hint": "关闭后仍可定时记录或提醒。"
+        "hint": "允许通过 /claude 查询额度。关闭后仍可定时记录或自动提醒，但无法使用“仅查询时记录”模式。"
       },
       "record_mode": {
-        "description": "如何记录额度历史",
+        "description": "记录模式",
         "type": "string",
         "default": "scheduled",
-        "hint": "scheduled 定时记录，manual 仅查询时记录，off 不保存历史。只查余额选 off，只收提醒选 off 并开启提醒。manual 需要允许查询，每次重置后都要重新查询才能安排下一次。",
+        "hint": "scheduled 定时记录。manual 仅查询时记录，每次重置后需再次查询才能安排下次提醒。off 不保存历史，开启提醒后仍会定时更新重置时间。",
         "options": [
           "scheduled",
           "manual",
@@ -296,16 +297,16 @@
         "obvious_hint": true
       },
       "claude_interval_minutes": {
-        "description": "每隔几分钟更新一次",
+        "description": "更新间隔（分钟）",
         "type": "int",
         "default": 30,
-        "hint": "定时记录和只收提醒时生效。最短 5 分钟。"
+        "hint": "定时记录或仅接收自动提醒时，按此间隔在后台更新额度。默认 30 分钟，最短 5 分钟。手动查询不受此间隔限制。"
       },
       "reset_windows": {
-        "description": "哪些额度到点时提醒我",
+        "description": "重置提醒周期",
         "type": "list",
         "default": [],
-        "hint": "只提醒通用额度，不含模型专项额度。不选则关闭个人提醒。",
+        "hint": "可多选，留空关闭个人提醒。仅支持 5 小时和每周通用额度，模型专项额度仅供查询。",
         "options": [
           "5h",
           "weekly"
@@ -317,10 +318,10 @@
         "render_type": "checkbox"
       },
       "claude_reset_targets": {
-        "description": "提醒发到哪个群或私聊",
+        "description": "提醒接收会话",
         "type": "list",
         "default": [],
-        "hint": "群内全员可见。不能选择会话时，由机器人管理员发送 /usage_status 获取完整标识，如 aiocqhttp:GroupMessage:123456789。",
+        "hint": "选择接收提醒的群聊或私聊，群内全员可见。管理员可在目标会话发送 /usage_status 获取完整标识。手动填写时每行一个，例如 aiocqhttp:GroupMessage:123456789。",
         "_special": "umo"
       },
       "advanced": {
@@ -329,16 +330,16 @@
         "collapsed": true,
         "items": {
           "claude_credentials_path": {
-            "description": "Claude Code 登录文件位置",
+            "description": "凭据文件路径",
             "type": "string",
             "default": "~/.claude/.credentials.json",
-            "hint": "在 macOS 上找不到文件时还会尝试系统钥匙串。"
+            "hint": "填写 Claude Code 登录凭据文件的路径，默认 ~/.claude/.credentials.json。macOS 上找不到文件时会尝试读取系统钥匙串。"
           },
           "claude_account": {
             "description": "账号别名",
             "type": "string",
             "default": "",
-            "hint": "切换账号时同步修改，区分不同账号的历史和提醒。留空沿用原历史。"
+            "hint": "用于区分不同账号的历史记录和重置提醒。切换账号时请更换别名，留空沿用未设置别名时的记录。"
           }
         }
       },
@@ -386,22 +387,22 @@
     "collapsed": true,
     "items": {
       "qwen_enable": {
-        "description": "启用千问 Token Plan 账号额度",
+        "description": "启用额度监控",
         "type": "bool",
         "default": false,
-        "hint": "可分别控制指令查询、保存历史和个人提醒。"
+        "hint": "控制本平台的账号额度查询、历史记录和重置提醒。"
       },
       "query_enabled": {
-        "description": "允许用 /qwen 查询额度",
+        "description": "指令查询",
         "type": "bool",
         "default": true,
-        "hint": "关闭后仍可定时记录或提醒。"
+        "hint": "允许通过 /qwen 查询额度。关闭后仍可定时记录或自动提醒，但无法使用“仅查询时记录”模式。"
       },
       "record_mode": {
-        "description": "如何记录额度历史",
+        "description": "记录模式",
         "type": "string",
         "default": "scheduled",
-        "hint": "scheduled 定时记录，manual 仅查询时记录，off 不保存历史。只查余额选 off，只收提醒选 off 并开启提醒。manual 需要允许查询，每次重置后都要重新查询才能安排下一次。",
+        "hint": "scheduled 定时记录。manual 仅查询时记录，每次重置后需再次查询才能安排下次提醒。off 不保存历史，开启提醒后仍会定时更新重置时间。",
         "options": [
           "scheduled",
           "manual",
@@ -415,22 +416,22 @@
         "obvious_hint": true
       },
       "qwen_interval_minutes": {
-        "description": "每隔几分钟更新一次",
+        "description": "更新间隔（分钟）",
         "type": "int",
         "default": 60,
-        "hint": "定时记录和只收提醒时生效。最短 5 分钟。"
+        "hint": "定时记录或仅接收自动提醒时，按此间隔在后台更新额度。默认 60 分钟，最短 5 分钟。手动查询不受此间隔限制。"
       },
       "qwen_monthly_reset_push": {
-        "description": "个人版月度额度到点时提醒",
+        "description": "月度重置提醒",
         "type": "bool",
         "default": false,
-        "hint": "需要有效个人版的明确月度重置时间，团队版不支持。"
+        "hint": "仅适用于有效的个人版订阅，需取得明确的月度重置时间并设置接收会话。团队版或仅有订阅到期日期时不发送提醒。"
       },
       "qwen_reset_targets": {
-        "description": "提醒发到哪个群或私聊",
+        "description": "提醒接收会话",
         "type": "list",
         "default": [],
-        "hint": "群内全员可见。不能选择会话时，由机器人管理员发送 /usage_status 获取完整标识，如 aiocqhttp:GroupMessage:123456789。",
+        "hint": "选择接收提醒的群聊或私聊，群内全员可见。管理员可在目标会话发送 /usage_status 获取完整标识。手动填写时每行一个，例如 aiocqhttp:GroupMessage:123456789。",
         "_special": "umo"
       },
       "advanced": {
@@ -439,44 +440,46 @@
         "collapsed": true,
         "items": {
           "qianwen_command": {
-            "description": "千问命令所在位置",
+            "description": "千问 CLI 路径",
             "type": "string",
             "default": "",
-            "hint": "通常留空。便携版可填 qianwen.cmd 完整路径。"
+            "hint": "留空自动查找 qianwen。使用便携版时可填写可执行文件的完整路径，例如 Windows 下的 qianwen.cmd。"
           },
           "node_dir": {
-            "description": "Node.js 所在文件夹",
+            "description": "Node.js 目录",
             "type": "string",
             "default": "",
-            "hint": "便携版且找不到 Node.js 时填写。"
+            "hint": "Windows 便携版无法自动找到 Node.js 时，填写包含 node.exe 的目录。通常可留空。"
           },
           "cli_timeout": {
-            "description": "每条千问命令最长等几秒",
+            "description": "命令超时（秒）",
             "type": "int",
-            "default": 60
+            "default": 60,
+            "hint": "每条千问 CLI 命令的最长等待时间，默认 60 秒。"
           },
           "estimate_model": {
-            "description": "按哪个模型估算剩余 Token",
+            "description": "Token 估算模型",
             "type": "string",
-            "default": "qwen4-max"
+            "default": "qwen4-max",
+            "hint": "按指定模型的公开价格将剩余 Credits 折算为可用 Token 数。填写模型 ID，默认 qwen4-max。"
           },
           "estimate_cache_hit_percent": {
-            "description": "预计多少输入按缓存价计费（%）",
+            "description": "输入缓存命中率（%）",
             "type": "float",
             "default": 93.0,
-            "hint": "填 93 代表 93%。只影响估算。"
+            "hint": "按缓存读取价格计算的输入 Token 占比。填 93 表示 93%，仅用于估算剩余 Token 数。"
           },
           "estimate_output_ratio_percent": {
-            "description": "预计输出占全部 Token 的比例（%）",
+            "description": "输出 Token 占比（%）",
             "type": "float",
             "default": 0.8,
-            "hint": "填 0.8 代表 0.8%。只影响估算。"
+            "hint": "输出 Token 占输入和输出总量的比例。填 0.8 表示 0.8%，仅用于估算剩余 Token 数。"
           },
           "qwen_account": {
             "description": "账号别名",
             "type": "string",
             "default": "",
-            "hint": "切换账号时同步修改，区分不同账号的历史和提醒。留空沿用原历史。"
+            "hint": "用于区分不同账号的历史记录和重置提醒。切换账号时请更换别名，留空沿用未设置别名时的记录。"
           }
         }
       },
@@ -554,10 +557,10 @@
     "collapsed": true,
     "items": {
       "announcements": {
-        "description": "Codex 公开重置公告",
+        "description": "公开重置公告",
         "type": "string",
         "default": "off",
-        "hint": "off 关闭，collect 仅收集，push 收集并推送。来自 codex-resets.com，无需启用个人账号。",
+        "hint": "off 关闭，collect 仅收集，push 收集并推送。公告来自 codex-resets.com，可独立于账号额度监控使用。",
         "options": [
           "off",
           "collect",
@@ -570,22 +573,22 @@
         ]
       },
       "codex_enable": {
-        "description": "启用 Codex 账号额度",
+        "description": "启用额度监控",
         "type": "bool",
         "default": false,
-        "hint": "可分别控制指令查询、保存历史和个人提醒。"
+        "hint": "控制本平台的账号额度查询、历史记录和重置提醒。关闭后仍可独立订阅公开重置公告。"
       },
       "query_enabled": {
-        "description": "允许用 /codex 查询额度",
+        "description": "指令查询",
         "type": "bool",
         "default": true,
-        "hint": "关闭后仍可定时记录或提醒。"
+        "hint": "允许通过 /codex 查询额度。关闭后仍可定时记录或自动提醒，但无法使用“仅查询时记录”模式。"
       },
       "record_mode": {
-        "description": "如何记录额度历史",
+        "description": "记录模式",
         "type": "string",
         "default": "scheduled",
-        "hint": "scheduled 定时记录，manual 仅查询时记录，off 不保存历史。只查余额选 off，只收提醒选 off 并开启提醒。manual 需要允许查询，每次重置后都要重新查询才能安排下一次。",
+        "hint": "scheduled 定时记录。manual 仅查询时记录，每次重置后需再次查询才能安排下次提醒。off 不保存历史，开启提醒后仍会定时更新重置时间。",
         "options": [
           "scheduled",
           "manual",
@@ -599,16 +602,16 @@
         "obvious_hint": true
       },
       "codex_interval_minutes": {
-        "description": "每隔几分钟更新一次",
+        "description": "更新间隔（分钟）",
         "type": "int",
         "default": 30,
-        "hint": "定时记录和只收提醒时生效。最短 1 分钟。"
+        "hint": "定时记录或仅接收自动提醒时，按此间隔在后台更新额度。默认 30 分钟，最短 1 分钟。手动查询不受此间隔限制。"
       },
       "reset_windows": {
-        "description": "哪些额度到点时提醒我",
+        "description": "重置提醒周期",
         "type": "list",
         "default": [],
-        "hint": "只支持在线账号。无需打开公开公告，离线记录不用于提醒。不选则关闭个人提醒。",
+        "hint": "可多选，留空关闭个人提醒。仅支持在线账号，无需开启公开重置公告。",
         "options": [
           "5h",
           "weekly"
@@ -620,23 +623,23 @@
         "render_type": "checkbox"
       },
       "codex_reset_targets": {
-        "description": "提醒发到哪个群或私聊",
+        "description": "提醒接收会话",
         "type": "list",
         "default": [],
-        "hint": "个人提醒发到这里，公开公告默认也发到这里。可在高级设置单独指定公告会话。群内全员可见。机器人管理员可发送 /usage_status 获取完整标识。",
+        "hint": "选择接收提醒的群聊或私聊，群内全员可见。管理员可在目标会话发送 /usage_status 获取完整标识。公开公告默认沿用此设置，可在高级设置中单独指定。",
         "_special": "umo"
       },
       "codex_reset_chart": {
-        "description": "查询时附上相关重置公告",
+        "description": "显示重置公告",
         "type": "bool",
         "default": false,
-        "hint": "文字可展示已收集的公告，图卡只标记采样确认的提前重置。"
+        "hint": "在查询摘要中显示已收集的相关公告。图卡仅标记有公告和采样数据共同确认的提前重置。此项不会开启公告采集或推送。"
       },
       "codex_5h_chart": {
-        "description": "单独绘制 5 小时曲线",
+        "description": "5 小时独立图表",
         "type": "bool",
         "default": false,
-        "hint": "关闭时在周图副标题显示 5 小时摘要。"
+        "hint": "开启后单独绘制 5 小时额度曲线。关闭时在每周额度图的副标题中显示 5 小时摘要。"
       },
       "advanced": {
         "description": "高级设置",
@@ -644,42 +647,42 @@
         "collapsed": true,
         "items": {
           "announcement_targets": {
-            "description": "公开公告单独发到哪里",
+            "description": "公告接收会话",
             "type": "list",
             "default": [],
-            "hint": "留空沿用上面的提醒会话。可把公告发到群聊，个人到点提醒留在私聊。",
+            "hint": "单独指定接收公开重置公告的群聊或私聊。留空沿用“提醒接收会话”。可将公告发到群聊，个人提醒发到私聊。",
             "_special": "umo"
           },
           "codex_auth_dir": {
-            "description": "在线账号登录文件夹",
+            "description": "账号认证目录",
             "type": "string",
             "default": "",
-            "hint": "包含 codex-*.json 的文件夹。留空从工作目录下的 cliproxyapi/auth 查找。"
+            "hint": "填写包含 codex-*.json 认证文件的目录。留空使用工作目录下的 cliproxyapi/auth。"
           },
           "codex_proxy_url": {
-            "description": "查询账号额度时使用的代理",
+            "description": "账号查询代理",
             "type": "string",
             "default": "",
-            "hint": "留空直连，不影响公告。旧版面板可能明文显示，请避免填写带密码的地址。",
+            "hint": "仅用于在线查询账号额度，留空直连。公开公告不使用此代理。旧版面板可能明文显示代理地址，请避免填写带密码的地址。",
             "secret": true
           },
           "codex_home": {
-            "description": "Codex 本地数据文件夹",
+            "description": "本地数据目录",
             "type": "string",
             "default": "~/.codex",
-            "hint": "填包含 sessions 的上级目录，用于离线查询。"
+            "hint": "填写包含 sessions 子目录的 Codex 数据目录，默认 ~/.codex。离线查询从此处读取本地会话记录。"
           },
           "codex_weekly_multipliers": {
-            "description": "换套餐后折算历史周用量",
+            "description": "周额度倍率规则",
             "type": "text",
             "default": "",
-            "hint": "仅用于在线账号周额度，不确定请留空。每行填套餐 | 生效时间 | 倍率，例如 plus | 2026-12-01T00:00:00+08:00 | 1。兼容旧 JSON。"
+            "hint": "更换套餐后按倍率折算历史周用量。仅适用于在线账号，不确定时请留空。每行填写“套餐 | 生效时间 | 倍率”，例如 plus | 2026-12-01T00:00:00+08:00 | 1。兼容旧版 JSON 数组。"
           },
           "offline_only": {
-            "description": "只读本地会话记录",
+            "description": "离线模式",
             "type": "bool",
             "default": false,
-            "hint": "仅适合离线查询和记录。离线数据无法安排个人提醒。初版离线配置升级后自动选中。"
+            "hint": "仅使用本地会话记录查询和保存额度，不发起账号请求。离线模式不支持个人重置提醒，公开公告仍可独立使用。初版离线配置升级后默认开启。"
           }
         }
       },
