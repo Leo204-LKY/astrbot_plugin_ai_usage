@@ -5,14 +5,14 @@ from datetime import datetime
 
 from .agy_collectors import WEEK
 from .pace import BG, CJK_FONTS, Analysis, PanelSpec, analyze, draw_panel
-from .quota_report import format_quota_lines, weekly_subtitle
+from .quota_report import format_quota_lines, fresh_series, weekly_subtitle
 
 
 def build_analyses(store_series, now: float, lookback_h: float) -> list[Analysis]:
     return [
         analyze(series, now, lookback_h)
-        for (provider, _), series in sorted(store_series.items())
-        if provider == "claude" and series and now - series[-1].ts <= 6 * 3600
+        for (provider, _), series in sorted(fresh_series(store_series, now).items())
+        if provider == "claude"
     ]
 
 
@@ -31,6 +31,7 @@ def summary_text(analyses: list[Analysis], error: str, now: float, tz,
 
 
 def render_chart(store_series, now: float, tz, out_path: str, lookback_h: float = 24) -> str | None:
+    store_series = fresh_series(store_series, now)
     weekly = store_series.get(("claude", "weekly"), [])
     if not weekly:
         return None

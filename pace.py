@@ -183,6 +183,8 @@ def is_idle(seg: list, now: float) -> bool:
         return False
     if cur.resets_at is None or cur.resets_at <= now:
         return True
+    if cur.provider not in ("antigravity", "antigravity-reset"):
+        return False  # 其他平台的固定重置时间不因用量为零而失效
     # agy 实测：未开始的桶 reset_time = 查询时刻 + 窗口长度（逐秒变化），单个采样即可识别
     if abs(cur.resets_at - (cur.ts + cur.window_sec)) < 120:
         return True
@@ -699,19 +701,35 @@ def draw_panel(ax, series: list, spec: PanelSpec, now: float, tz, lookback_h: fl
     ax.annotate("累计已用", (0, 0), xycoords="axes fraction", xytext=(-8, -18),
                 textcoords="offset points", color=MUTED, fontsize=7.5, va="top", ha="right")
 
-    if span <= 9 * 86400:
+    def tick_label(value, _):
+        stamp = mdates.num2date(value, tz)
+        if t0 <= now <= right:
+            # 日期和当前读数画在同一行。按实际面板宽度预留时间标签的位置。
+            width = ax.get_window_extent().width * 72 / ax.figure.dpi
+            distance = (stamp.timestamp() - now) / span * width
+            offset = {"center": 0, "left": 16, "right": -16}[now_ha]
+            if abs(distance - offset) < 29:
+                return ""
+        if span <= 6 * 3600:
+            return f"{stamp:%H:%M}"
+        if span <= 9 * 86400:
+            return f"{stamp:%m/%d}\n{weekday_label(stamp)}"
+        return f"{stamp:%m/%d}"
+
+    if span <= 6 * 3600:
+        ax.xaxis.set_major_locator(mdates.HourLocator(tz=tz))
+        ax.xaxis.set_major_formatter(FuncFormatter(tick_label))
+    elif span <= 9 * 86400:
         # 短周期（agy 一周）：0 点画分隔线，两行 "MM/DD\n周X" 写在当天正中（12 点）
         ax.xaxis.set_major_locator(mdates.DayLocator(tz=tz))
         ax.xaxis.set_major_formatter(NullFormatter())
         ax.xaxis.set_minor_locator(mdates.HourLocator(byhour=12, tz=tz))
-        ax.xaxis.set_minor_formatter(FuncFormatter(
-            lambda v, _: f"{mdates.num2date(v, tz):%m/%d}\n{weekday_label(mdates.num2date(v, tz))}"
-        ))
+        ax.xaxis.set_minor_formatter(FuncFormatter(tick_label))
     else:
         # 长周期（qwen 一个月）：每 7 天一条主刻度 + 日期标签，免得挤成一团
         step = 7 if span > 14 * 86400 else 3
         ax.xaxis.set_major_locator(mdates.DayLocator(interval=step, tz=tz))
-        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{mdates.num2date(v, tz):%m/%d}"))
+        ax.xaxis.set_major_formatter(FuncFormatter(tick_label))
         ax.xaxis.set_minor_locator(mdates.DayLocator(tz=tz))
         ax.xaxis.set_minor_formatter(NullFormatter())
     ax.tick_params(which="both", colors=MUTED, labelsize=8)

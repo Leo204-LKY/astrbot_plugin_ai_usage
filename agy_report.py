@@ -17,7 +17,7 @@ from .pace import (
     draw_panel,
 )
 
-from .quota_report import format_quota_lines, weekly_subtitle
+from .quota_report import format_quota_lines, fresh_series, weekly_subtitle
 
 BIN_SEC = 2 * 3600                                # 柱状图每根柱代表的时长
 GROUPS = {  # key -> (标题, 主色)
@@ -96,8 +96,8 @@ def summary_text(analyses: list[Analysis], error: str, now: float, tz,
 def build_analyses(store_series, now, lookback_h, max_age=6 * 3600) -> list[Analysis]:
     out = [
         analyze(series, now, lookback_h)
-        for (provider, _), series in sorted(store_series.items())
-        if provider == "antigravity" and series and now - series[-1].ts <= max_age
+        for (provider, _), series in sorted(fresh_series(store_series, now, max_age).items())
+        if provider == "antigravity"
     ]
     out.sort(key=lambda a: (0 if a.cur.window.startswith("gemini") else 1, a.cur.window_sec))
     return out
@@ -128,6 +128,7 @@ def render_chart(store_series: dict[tuple[str, str], list[Sample]], now: float, 
                  lookback_h: float = 24, days: float = 7) -> str | None:
     """所有模型组竖向拼成一张适合手机竖屏的图。
     左轴：每周已用（折线）+ 理论已用（白线）；右轴：每个采集间隔的消耗（柱）；红色竖虚线：每周重置。"""
+    store_series = fresh_series(store_series, now)
     panels = []
     for group, (title, color) in GROUPS.items():
         s5 = store_series.get(("antigravity", f"{group}:5h"), [])

@@ -4,6 +4,13 @@ from datetime import datetime
 from .pace import Analysis, fmt_dur as _fmt_dur, weekday_label as _wd
 
 
+def fresh_series(stored, now: float, max_age=6 * 3600):
+    """文字和图卡使用相同的过期判断，保留有效窗口内的历史点。"""
+    return {key: series for key, series in stored.items()
+            if series and now - series[-1].ts <= max_age
+            and (not series[-1].resets_at or series[-1].resets_at > now)}
+
+
 def format_quota_lines(analyses: list[Analysis], now: float, tz, *, strip_prefix: bool = False) -> list[str]:
     lines = []
     for a in analyses:

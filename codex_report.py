@@ -22,6 +22,12 @@ def _series(account: CodexAccount, window: str, stored: Series) -> list[Sample]:
     return [s for s in history if s.ts < sample.ts] + [sample]
 
 
+def _account_message(account, tz):
+    if account.key == "local-session":
+        return account.message + f"（采样于 {datetime.fromtimestamp(account.observed_at, tz):%m-%d %H:%M}）"
+    return account.message
+
+
 def _percent(value: float | None) -> str:
     return '—' if value is None else f'{value:g}%'
 
@@ -64,12 +70,15 @@ def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookba
             lines.append(f'{prefix}套餐 {account.plan} | 5h剩 {_remaining(windows.get("5h", {}))}'
                          f' | 周剩 {_remaining(windows.get("weekly", {}))}')
             if account.message:
-                lines.append(account.message)
+                lines.append(_account_message(account, tz))
         if not snapshot.accounts:
             lines.append('未找到 Codex 账号')
         for name, raw in sorted(snapshot.images.items()):
             seconds = raw.get('seconds')
             period = f' · {fmt_dur(seconds)}' if seconds else ''
+            if raw.get("reset_at") and raw["reset_at"] <= now:
+                lines.append(f'生图 {name}{period}：快照已过期，当前余额未知')
+                continue
             lines.append(f'生图 {name}{period}：剩 {_remaining(raw)} | 重置 {_reset(raw.get("reset_at"), now)}')
         return '\n'.join(lines + notes)
 
@@ -78,7 +87,7 @@ def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookba
         if len(snapshot.accounts) > 1:
             lines.append(f'【账号 {index} · {account.plan}】')
         if account.message:
-            lines.append(account.message)
+            lines.append(_account_message(account, tz))
         for window, (label, _) in WINDOWS.items():
             raw = account.windows.get(window, {})
             series = _series(account, window, stored)
@@ -103,11 +112,12 @@ def summary_text(snapshot: CodexSnapshot, stored: Series, now: float, tz, lookba
         windows = account.windows
         lines.append(f'{prefix}套餐 {account.plan} | 5h 剩余 {_remaining(windows.get("5h", {}))}'
                      f' | 每周剩余 {_remaining(windows.get("weekly", {}))}')
-    if not snapshot.images:
-        lines.append('生图窗口（最近快照）：暂无记录')
     for name, raw in sorted(snapshot.images.items()):
         seconds = raw.get('seconds')
         period = f' · {fmt_dur(seconds)}' if seconds else ''
+        if raw.get("reset_at") and raw["reset_at"] <= now:
+            lines.append(f'生图窗口：{name}{period} | 快照已过期，当前余额未知')
+            continue
         lines.append(f'生图窗口（最近快照）：{name}{period} | 剩余 {_remaining(raw)}'
                      f' | 重置 {_reset(raw.get("reset_at"), now)}')
     return '\n'.join(lines + notes)
