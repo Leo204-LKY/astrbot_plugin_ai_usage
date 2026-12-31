@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from test_usage import agy, load_plugin, qw, qwen_report, Store
 from astrbot_plugin_ai_usage import agy_report, claude_report
 from astrbot_plugin_ai_usage.codex_collectors import CodexAccount, CodexCollector, CodexSnapshot
-from astrbot_plugin_ai_usage.codex_reset_collectors import Reset, _TranslationParser, parse_resets
+from astrbot_plugin_ai_usage.codex_reset_collectors import Reset, parse_resets
 from astrbot_plugin_ai_usage.quota import QuotaMultipliers
 from astrbot_plugin_ai_usage.settings import PROVIDERS, get_setting, migrate_config
 
@@ -239,14 +239,11 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_announcement_post_modes(self):
         targets = {TARGET, "test:GroupMessage:88"}
         bot = self.make_bot({"codex": {"announcements": "push", "codex_reset_targets": list(targets)}})
-        parser = _TranslationParser()
-        parser.feed('<li data-tweet-id="3"><p data-role="tweet-display-text">已重置<br>祝好运</p></li>'
-                    '<li data-tweet-id="observed-3"><p data-role="tweet-display-text">观察记录</p></li>'
-                    '<li data-tweet-id="4"><p data-role="tweet-display-text">Reset</p></li>')
-        self.assertEqual(parser.posts, {"3": "已重置\n祝好运"})
-        with patch(self.plugin.__module__ + ".MessageChain") as chain, \
-                patch(self.plugin.__module__ + ".fetch_translations",
-                      side_effect=[parser.posts, parser.posts, TimeoutError()]) as fetch:
+        bot.context.get_using_provider.return_value.meta.return_value.id = "default-model"
+        bot.context.llm_generate = AsyncMock(side_effect=[
+            Mock(completion_text="已重置\n祝好运"), Mock(completion_text="Reset"), TimeoutError(),
+        ])
+        with patch(self.plugin.__module__ + ".MessageChain") as chain:
             chain.return_value.message.side_effect = lambda text: text
             for i, (mode, expected) in enumerate([
                 ("off", ""), ("en", "Reset"), ("zh", "已重置\n祝好运"),
@@ -266,7 +263,35 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual("Reset" in text, expected == "Reset")
                     self.assertEqual("已重置\n祝好运" in text, expected.startswith("已重置"))
                     self.assertEqual("X 推文" in text, bool(expected))
-            self.assertEqual(fetch.await_count, 3)
+                    self.assertEqual("AI 翻译" in text, expected.startswith("已重置"))
+            self.assertEqual(bot.context.llm_generate.await_count, 3)
+            for call in bot.context.llm_generate.await_args_list:
+                self.assertEqual(call.kwargs["chat_provider_id"], "default-model")
+                self.assertEqual(call.kwargs["prompt"], "Reset")
+
+    async def test_announcement_translation_prompt(self):
+        custom = "翻译成简体中文。\n保留时间和链接。"
+        bot = self.make_bot({"general": {"advanced": {"announcement_translation_prompt": custom}}})
+        bot.context.get_using_provider.return_value.meta.return_value.id = "default-model"
+        bot.context.llm_generate = AsyncMock(return_value=Mock(completion_text="已重置"))
+        default = schema_defaults()["general"]["advanced"]["announcement_translation_prompt"]
+        for value, expected in [(custom, custom), ("  ", default), ("", default)]:
+            bot.config["general"]["advanced"]["announcement_translation_prompt"] = value
+            await bot._translate_announcement("Reset")
+            args = bot.context.llm_generate.await_args.kwargs
+            self.assertEqual(args["system_prompt"], expected)
+            self.assertEqual(args["prompt"], "Reset")
+
+    async def test_announcement_translation_provider(self):
+        bot = self.make_bot({"general": {"announcement_translation_provider": "chosen"}})
+        bot.context.llm_generate = AsyncMock(return_value=Mock(completion_text=" 已重置 "))
+        self.assertEqual(await bot._translate_announcement("Reset"), "已重置")
+        self.assertEqual(bot.context.llm_generate.await_args.kwargs["chat_provider_id"], "chosen")
+        bot.context.get_using_provider.assert_not_called()
+        bot.config["general"]["announcement_translation_provider"] = ""
+        bot.context.get_using_provider.side_effect = ValueError("No provider")
+        self.assertEqual(await bot._translate_announcement("Reset"), "")
+        bot.context.llm_generate.assert_awaited_once()
 
     async def test_separate_announcement_targets(self):
         cfg = all_platforms("off", True)

@@ -4,7 +4,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from html.parser import HTMLParser
 
 import aiohttp
 
@@ -43,11 +42,6 @@ class Reset:
     @property
     def scheduled(self) -> bool:
         return self.key.startswith("scheduled:")
-
-    @property
-    def post_id(self) -> str:
-        key = self.key.removeprefix("scheduled:")
-        return key[2:] if key.startswith("x:") else ""
 
     @property
     def scope(self) -> str:
@@ -90,7 +84,7 @@ class Reset:
         if self.source:
             lines.append(f"来源：{self.source}")
         if post_mode == "zh" and translation:
-            lines.extend(["", f"X 推文（中文翻译）：{translation}"])
+            lines.extend(["", f"X 推文（AI 翻译）：{translation}"])
         elif post_mode in ("en", "zh") and self.post_text:
             lines.extend(["", f"X 推文（英文原文）：{self.post_text}"])
         if self.url:
@@ -153,49 +147,6 @@ def parse_status(payload: dict) -> list[Reset]:
         if plan:
             events.append(plan)
     return events
-
-
-class _TranslationParser(HTMLParser):
-    """中文版历史列表按推文 ID 匹配，跳过 observed 等站点记录。"""
-
-    def __init__(self):
-        super().__init__()
-        self.posts: dict[str, str] = {}
-        self._post_id = ""
-        self._parts = None
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "li":
-            self._post_id = dict(attrs).get("data-tweet-id") or ""
-            self._parts = None
-        elif tag == "p" and self._post_id.isdecimal() and dict(attrs).get("data-role") == "tweet-display-text":
-            self._parts = []
-        elif tag == "br" and self._parts is not None:
-            self._parts.append("\n")
-
-    def handle_data(self, data):
-        if self._parts is not None:
-            self._parts.append(data)
-
-    def handle_endtag(self, tag):
-        if tag == "li":
-            self._post_id = ""
-            self._parts = None
-        elif tag == "p" and self._parts is not None:
-            text = "".join(self._parts).strip()
-            if re.search(r"[一-鿿]", text):
-                self.posts[self._post_id] = text
-            self._parts = None
-
-
-async def fetch_translations() -> dict[str, str]:
-    parser = _TranslationParser()
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
-        async with session.get("https://codex-resets.com/zh-CN") as response:
-            response.raise_for_status()
-            parser.feed(await response.text())
-            parser.close()
-    return parser.posts
 
 
 async def _fetch(endpoint: str) -> dict:
