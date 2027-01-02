@@ -5,7 +5,7 @@ desc: |
   在聊天中查询剩余额度和下次重置时间，向指定群聊或私聊推送重置提醒。用量趋势图可对比本期和上期的消耗，预测额度何时用完。
   支持 Codex（/codex）、Claude Code（/claude）、千问 Token Plan（/qwen）和 Antigravity（/agy）。无需配置账号即可订阅 Codex、Claude Code 和 Antigravity 的公开重置公告。Codex 还支持计划重置预告。
   各平台默认关闭，可按需开启查询、定时记录和提醒。支持将查询权限限制为 AstrBot 管理员或白名单用户。
-version: 1.3.2
+version: 1.3.3
 author: LKY
 repo: https://github.com/Leo204-LKY/astrbot_plugin_ai_usage
 astrbot_version: ">=4.9.2"

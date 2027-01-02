@@ -4,7 +4,7 @@
 
 支持 Codex、Claude Code、千问 Token Plan 和 Antigravity。单独接收 [Codex、Claude Code 和 Antigravity 的公开重置公告](#codex-resets)无需配置账号。
 
-**[AstrBot Cloud 插件页](https://cloud.astrbot.app/plugin/Leo204-LKY/astrbot_plugin_ai_usage)** · 当前版本 `v1.3.2` · 需要 AstrBot `>= 4.9.2` · [更新日志](CHANGELOG.md)
+**[AstrBot Cloud 插件页](https://cloud.astrbot.app/plugin/Leo204-LKY/astrbot_plugin_ai_usage)** · 当前版本 `v1.3.3` · 需要 AstrBot `>= 4.9.2` · [更新日志](CHANGELOG.md)
 
 > **从 `v1.2.2` 或更早版本升级到 `v1.3.0` 或更高版本时，请先[备份](#upgrade)。** 插件会在首次加载时自动迁移配置。全新安装可直接开始。
 

@@ -1,5 +1,16 @@
 # 更新日志（CHANGELOG）
 
+## [1.3.3] - 2027-01-02
+
+### 新增
+
+- Claude Code 和 Antigravity 新增「公开重置公告」，默认关闭。可独立订阅 [Claude Resets](https://claude-resets.com/) 和 [Antigravity Resets](https://antigravity-resets.com/) 的已确认公告，无需配置账号。各平台可分别设置接收会话和更新间隔。
+- Claude 公告可附站点摘要，Antigravity 公告可附原帖正文，均支持使用 AstrBot 翻译。开启「查询时显示最近公告」后，`/claude` 和 `/agy` 的文字摘要会附上对应平台最近 7 天内收集到的最新公告。
+
+### 变更
+
+- 可累积重置公告会提示需要手动使用，避免误以为额度已自动恢复。
+
 ## [1.3.2] - 2026-12-31
 
 ### 新增
