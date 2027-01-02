@@ -300,8 +300,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         bot = self.bot
         module = type(bot).__module__
         source = "codex-resets.com"
-        bot._announcements = "push"
-        bot._announcement_targets = {"chat"}
+        bot._announcement_routes["codex-resets.com"] = {"chat"}
         now = datetime(2026, 12, 26, tzinfo=timezone.utc).timestamp()
         bot.store.configure_watch({"source:" + source, "chat"}, now)
         previous = {"reset_type": "regular", "announced_at": "2026-12-25T22:49:48Z",
@@ -347,8 +346,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 "source": {"type": "x_post", "url": "https://x.com/example/status/456"}}
         events = parse_status({"data": {"scheduled_reset": plan}})
         db.record_events(events, {"chat"}, now, status_source=source)
-        self.bot._announcements = "push"
-        self.bot._announcement_targets = {"chat"}
+        self.bot._announcement_routes["codex-resets.com"] = {"chat"}
         self.bot.context = Mock(send_message=AsyncMock(return_value=False))
         await self.bot._push_resets()
         self.bot.context.send_message.assert_not_awaited()

@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from .agy_collectors import Sample
-from .codex_reset_collectors import Reset, quota_reset_source
+from .codex_reset_collectors import Reset, public_target_prefix, quota_reset_source
 from .pace import find_prev_cycle, segments
 
 
@@ -138,7 +138,7 @@ class Store:
                 elif inserted.rowcount and event.announced > starts["source:" + event.source]:
                     provider, sep, _ = event.source.partition(":")
                     prefix = "target:codex:" if event.source in ("weekly", "5h") else (
-                        f"target:{provider}:" if sep else ""
+                        f"target:{provider}:" if sep else public_target_prefix(event.source)
                     )
                     self.db.executemany(
                         "INSERT OR IGNORE INTO codex_delivery VALUES (?,?,NULL)",
@@ -147,10 +147,10 @@ class Store:
             self.db.execute("DELETE FROM codex_events WHERE announced < ?", (now - 30 * 86400,))
             self.db.execute("DELETE FROM codex_delivery WHERE event_id NOT IN (SELECT id FROM codex_events)")
 
-    def reset_events(self, since: float) -> list[Reset]:
+    def reset_events(self, since: float, source: str = "codex-resets.com") -> list[Reset]:
         return [Reset(*row) for row in self.db.execute(
-            "SELECT * FROM codex_events WHERE source NOT IN ('weekly','5h') AND instr(source, ':')=0 "
-            "AND id NOT LIKE 'scheduled:%' AND announced >= ? ORDER BY announced DESC", (since,)
+            "SELECT * FROM codex_events WHERE source=? "
+            "AND id NOT LIKE 'scheduled:%' AND announced >= ? ORDER BY announced DESC", (source, since)
         )]
 
     def pending_resets(self):
@@ -159,7 +159,8 @@ class Store:
             "JOIN codex_watch w ON w.name='source:' || e.source "
             "JOIN codex_watch t ON t.name=(CASE WHEN e.source IN ('weekly','5h') THEN 'target:codex:' || d.target "
             "WHEN instr(e.source, ':') > 0 "
-            "THEN 'target:' || substr(e.source, 1, instr(e.source, ':')) || d.target ELSE d.target END) "
+            "THEN 'target:' || substr(e.source, 1, instr(e.source, ':')) || d.target "
+            "WHEN e.source='codex-resets.com' THEN d.target ELSE 'public:' || e.source || ':' || d.target END) "
             "WHERE d.sent IS NULL AND e.announced >= ? AND ((e.id LIKE 'scheduled:%' AND e.effective > ?) OR "
             "(e.id NOT LIKE 'scheduled:%' AND e.announced > w.started AND e.announced > t.started)) "
             "ORDER BY e.announced, e.id LIKE 'scheduled:%'", (time.time() - 30 * 86400, time.time())

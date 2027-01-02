@@ -26,7 +26,7 @@ except ImportError:  # 旧版或简化宿主
 
 from . import agy_collectors, agy_report, claude_collectors, claude_report, codex_report, qwen_collectors, qwen_report
 from .codex_collectors import CACHE_SECONDS, CodexCollector, CodexSnapshot
-from .codex_reset_collectors import SOURCES, fetch_status, quota_reset_source
+from .codex_reset_collectors import PUBLIC_PROVIDERS, SOURCES, fetch_status, public_target_prefix, quota_reset_source
 from .gate import check_permission
 from .quota import QuotaMultipliers
 from .settings import PROVIDERS, get_setting, migrate_config
@@ -90,12 +90,10 @@ class UsagePlugin(Star):
         self._reset_send_lock = asyncio.Lock()
         self._retries = {}
         self._quota_reset_routes = {}
-        self._announcements = self._cfg("codex", "announcements", "off")
-        sources = set(SOURCES) if self._announcements in ("collect", "push") else set()
-        watches = {"source:" + name for name in sources}
+        self._announcement_routes = {}
+        watches = set()
         self._reset_targets = set()
         self._reset_windows = set()
-        self._announcement_targets = set()
         for provider, (prefix, enable_key, name) in PROVIDERS.items():
             enabled = self._cfg(provider, enable_key, False)
             windows = set()
@@ -126,16 +124,25 @@ class UsagePlugin(Star):
             watches.update(f"target:{provider}:{target}" for target in targets)
             watches.update("source:" + quota_reset_source(provider, window, self._accounts[provider])
                            for window in windows)
-        if self._announcements == "push":
-            explicit = self._cfg("codex", "announcement_targets", [])
-            key = "codex_reset_targets" if explicit == [] else "announcement_targets"
-            self._announcement_targets = self._configured_reset_targets("codex", key)
-            if not self._announcement_targets:
-                self._issues.append("Codex 公开公告未配置有效的接收会话")
-            watches.update(self._announcement_targets)
+        for source, provider in PUBLIC_PROVIDERS.items():
+            mode = self._cfg(provider, "announcements", "off")
+            if mode not in ("collect", "push"):
+                continue
+            watches.add("source:" + source)
+            targets = set()
+            if mode == "push":
+                prefix, _, name = PROVIDERS[provider]
+                explicit = self._cfg(provider, "announcement_targets", [])
+                key = prefix + "_reset_targets" if explicit == [] else "announcement_targets"
+                targets = self._configured_reset_targets(provider, key)
+                if not targets:
+                    self._issues.append(f"{name} 公开公告未配置有效的接收会话")
+                watches.update(public_target_prefix(source) + target for target in targets)
+            self._announcement_routes[source] = targets
+        public_push = any(self._announcement_routes.values())
         for issue in self._issues:
             logger.warning(f"[usage] {issue}")
-        self.store.configure_watch(watches, time.time(), public_push=self._announcements == "push")
+        self.store.configure_watch(watches, time.time(), public_push=public_push)
         if self._reset_windows:
             self._codex.active_accounts = self._codex.configured_accounts()
             self._clean_codex_reminders()
@@ -154,9 +161,9 @@ class UsagePlugin(Star):
             else:
                 loop = self._quota_loop(provider, prefix)
             setattr(self, f"_{prefix}_task", asyncio.create_task(loop))
-        if sources:
-            self._announcement_task = asyncio.create_task(self._announcement_loop(sources))
-        if self._reset_windows or self._quota_reset_routes or self._announcement_targets:
+        if self._announcement_routes:
+            self._announcement_task = asyncio.create_task(self._announcement_loop(set(self._announcement_routes)))
+        if self._reset_windows or self._quota_reset_routes or public_push:
             self._reset_task = asyncio.create_task(self._reset_loop())
         self._log_timer = None
         self._clean_logs()
@@ -262,7 +269,7 @@ class UsagePlugin(Star):
     def _configured_reset_targets(self, provider: str, key: str) -> set[str]:
         targets = set()
         values = self._cfg(provider, key, [])
-        label = "Codex 公告" if key == "announcement_targets" else PROVIDERS[provider][2]
+        label = PROVIDERS[provider][2] + (" 公告" if key == "announcement_targets" else "")
         for index, value in enumerate(values if isinstance(values, list) else [], 1):
             target = value.strip() if isinstance(value, str) else ""
             parts = target.split(":", 2)
@@ -718,6 +725,15 @@ class UsagePlugin(Star):
         now = time.time()
         tz = qwen_report._tz(str(self._cfg("general", "timezone", "Asia/Shanghai") or "Asia/Shanghai"))
         lookback = self._number(provider, f"{command}_rate_lookback_hours", 24)
+        notice = ""
+        if self._cfg(provider, "show_announcement", False):
+            source = next(name for name, platform in PUBLIC_PROVIDERS.items() if platform == provider)
+            try:
+                events = self.store.reset_events(now - 7 * 86400, source)
+                if events:
+                    notice = "\n\n" + events[0].describe(tz)
+            except Exception as exc:
+                logger.warning(f"[{command}] 读取重置公告失败: {type(exc).__name__}")
         report = agy_report if provider == "antigravity" else claude_report
         series = self._quota_series(provider)
         last = max((points[-1].ts for points in series.values()), default=None)
@@ -738,12 +754,12 @@ class UsagePlugin(Star):
                             str(self.data_dir / f"{command}_card.png"), lookback,
                         )
                         if path:
-                            text = report.summary_text(analyses, error, now, tz, skipped, compact=True)
+                            text = report.summary_text(analyses, error, now, tz, skipped, compact=True) + notice
                             await event.send(event.chain_result([Comp.Plain(text), Comp.Image.fromFileSystem(path)]))
                             return
                     except Exception as e:
                         logger.warning(f"[{command}] 图卡生成或发送失败，退回纯文本: {type(e).__name__}")
-            text = report.summary_text(analyses, error, now, tz, skipped)
+            text = report.summary_text(analyses, error, now, tz, skipped) + notice
             await event.send(event.plain_result(text))
         except Exception as e:
             logger.error(f"[{command}] 文本发送失败: {type(e).__name__}")
@@ -769,10 +785,15 @@ class UsagePlugin(Star):
             return snapshot
 
     async def _announcement_loop(self, sources: set[str]):
-        interval = self._number("codex", "codex_reset_interval_minutes", 10)
-        targets = self._announcement_targets
+        await asyncio.gather(*(self._poll_announcements(name) for name in sources))
+
+    async def _poll_announcements(self, name: str):
+        provider = PUBLIC_PROVIDERS[name]
+        prefix = PROVIDERS[provider][0]
+        interval = self._number(provider, prefix + "_reset_interval_minutes", 10)
+        targets = self._announcement_routes[name]
         while True:
-            for name in sorted(sources):
+            if provider == "codex":
                 self._verified_sources.discard(name)
                 try:
                     status = await fetch_status()
@@ -780,11 +801,11 @@ class UsagePlugin(Star):
                     self._verified_sources.add(name)
                 except Exception as exc:
                     logger.warning(f"[codex] 重置预告采集失败 {name}: {type(exc).__name__}")
-                try:
-                    events = await SOURCES[name]()
-                    self.store.record_events(events, targets, time.time())
-                except Exception as exc:
-                    logger.warning(f"[codex] 重置公告采集失败 {name}: {type(exc).__name__}")
+            try:
+                events = await SOURCES[name]()
+                self.store.record_events(events, targets, time.time())
+            except Exception as exc:
+                logger.warning(f"[{provider}] 重置公告采集失败 {name}: {type(exc).__name__}")
             await asyncio.sleep(interval * 60)
 
     async def _reset_loop(self):
@@ -826,7 +847,7 @@ class UsagePlugin(Star):
                         continue
                     targets = self._reset_targets
                 else:
-                    targets = self._announcement_targets
+                    targets = self._announcement_routes.get(event.source, set())
                     if event.scheduled and event.source not in self._verified_sources:
                         continue
                 if target not in targets or target in self._unsupported_targets:
@@ -838,10 +859,9 @@ class UsagePlugin(Star):
             batches = {(target, key) for target, items in deliveries.items() for key in items}
             self._retries = {k: state for k, state in self._retries.items() if k in batches}
             self._sent_uncommitted.intersection_update((t, e.key) for t, e in pending)
-            post_mode = self._cfg("codex", "announcement_post", "off")
             # 同一轮投递按正文共享翻译任务，其他会话的个人提醒无需等待。
             translations = {}
-            await asyncio.gather(*(self._send_target(t, items, tz, post_mode, translations)
+            await asyncio.gather(*(self._send_target(t, items, tz, translations)
                                    for t, items in deliveries.items()))
 
     async def _translate_announcement(self, text: str) -> str:
@@ -863,7 +883,7 @@ class UsagePlugin(Star):
             logger.warning(f"[usage] 公告翻译失败，附上英文原文: {type(exc).__name__}")
             return ""
 
-    async def _send_target(self, target, batches, tz, post_mode, translations):
+    async def _send_target(self, target, batches, tz, translations):
         for key, events in batches.items():
             retry_key = (target, key)
             attempts, retry_at = self._retries.get(retry_key, (0, 0))
@@ -873,6 +893,8 @@ class UsagePlugin(Star):
                 unsent = [e for e in events if (target, e.key) not in self._sent_uncommitted]
                 if unsent:
                     event = unsent[0]
+                    provider = PUBLIC_PROVIDERS.get(event.source)
+                    post_mode = self._cfg(provider, "announcement_post", "off") if provider else "off"
                     translation = ""
                     if post_mode == "zh" and event.post_text:
                         if event.post_text not in translations:
@@ -887,7 +909,8 @@ class UsagePlugin(Star):
                         event = replace(event, plan="、".join(sorted({item.plan for item in unsent})))
                     elif event.source in ("weekly", "5h") and len(unsent) > 1:
                         event = replace(event, plan=str(len(unsent)))
-                    can_query = self._cfg("codex", "codex_enable", False) and self._cfg("codex", "query_enabled", True)
+                    can_query = (provider and self._cfg(provider, PROVIDERS[provider][1], False)
+                                 and self._cfg(provider, "query_enabled", True))
                     text = event.notification(tz, can_query=can_query, post_mode=post_mode,
                                               translation=translation)
                     sent = await asyncio.wait_for(self.context.send_message(target, MessageChain().message(text)), 30)
@@ -955,12 +978,15 @@ class UsagePlugin(Star):
                 place = "本会话接收" if target in targets else "发往其他会话"
                 lines.append(f"  {label} · {when} · {place}")
         public = {"off": "关闭", "collect": "仅收集", "push": "收集并推送"}
-        place = ""
-        if self._announcement_targets:
-            place = " · 本会话接收" if target in self._announcement_targets else " · 发往其他会话"
-        lines.append("Codex 公告 · " + public.get(self._announcements, "关闭") + place)
-        if self._announcements == "push" and not self._verified_sources:
-            lines.append("  正在等待首次公告状态核验，暂不发送缓存预告")
+        for source, provider in PUBLIC_PROVIDERS.items():
+            mode = self._cfg(provider, "announcements", "off")
+            targets = self._announcement_routes.get(source)
+            place = ""
+            if targets:
+                place = " · 本会话接收" if target in targets else " · 发往其他会话"
+            lines.append(f"{PROVIDERS[provider][2]} 公告 · {public.get(mode, '关闭')}{place}")
+            if provider == "codex" and mode == "push" and source not in self._verified_sources:
+                lines.append("  正在等待首次公告状态核验，暂不发送缓存预告")
         if target in self._unsupported_targets:
             lines.append("本会话平台不支持主动发送，请更换接收会话")
         elif any(key[0] == target for key in self._retries):

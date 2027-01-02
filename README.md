@@ -2,7 +2,7 @@
 
 向 AstrBot 发送指令，查询**剩余额度和下次重置时间**，也可以在群聊或私聊接收**重置提醒**。通过**用量趋势图**对比本期和上期的消耗，查看预计耗尽时间。
 
-支持 Codex、Claude Code、千问 Token Plan 和 Antigravity。只想接收 [Codex Resets 重置预告和确认](#codex-resets)时，无需配置 Codex 账号。
+支持 Codex、Claude Code、千问 Token Plan 和 Antigravity。单独接收 [Codex、Claude Code 和 Antigravity 的公开重置公告](#codex-resets)无需配置账号。
 
 **[AstrBot Cloud 插件页](https://cloud.astrbot.app/plugin/Leo204-LKY/astrbot_plugin_ai_usage)** · 当前版本 `v1.3.2` · 需要 AstrBot `>= 4.9.2` · [更新日志](CHANGELOG.md)
 
@@ -57,7 +57,7 @@
 <a id="docker"></a>
 ## Docker 部署时如何配置查询指令
 
-**插件在 AstrBot 容器里运行。** WebUI 填容器内路径，`~` 指容器内运行用户的家目录。宿主机上安装的程序和登录状态不会自动带入容器。只需配置要用的指令，单独订阅 Codex 公开公告可以跳过本节。
+**插件在 AstrBot 容器里运行。** WebUI 填容器内路径，`~` 指容器内运行用户的家目录。宿主机上安装的程序和登录状态不会自动带入容器。只需配置要用的指令，单独订阅公开公告可以跳过本节。
 
 以下命令在**宿主机的 Compose 项目目录**执行，沿用 [AstrBot 官方示例](https://github.com/AstrBotDevs/AstrBot/blob/master/compose.yml)中的服务名 `astrbot`。如有不同，用第一条命令查服务名并替换。登录 CLI 和测试时请使用与 AstrBot 相同的用户。
 
@@ -197,7 +197,7 @@ docker compose exec -T astrbot sh -c '"$HOME/.local/bin/agy" -p /usage --output-
 | 仅定时记录 | 按需 | 定时记录 | 不选 | 定时获取额度并保存，关闭公告时不主动发消息 |
 | 仅接收重置提醒 | 按需 | 不保存历史 | 选周期并填会话 | 定时更新截止时间，不追加用量历史 |
 | 记录并提醒 | 按需 | 定时记录 | 选周期并填会话 | 一次采集同时更新用量和截止时间 |
-| 仅订阅 Codex 公告 | 无需设置 | 无需设置 | 不选 | 保持额度监控关闭，将“公开重置公告”设为“收集并推送”，指定接收会话。无需个人凭据 |
+| 仅订阅公开重置公告 | 无需设置 | 无需设置 | 不选 | 保持额度监控关闭，将“公开重置公告”设为“收集并推送”，指定接收会话。无需个人凭据 |
 
 **“仅查询时记录”不会自动更新提醒。** 开启重置提醒后，首次查询会安排下一次提醒。每次重置后需重新查询，获取新的重置时间。如需自动提醒且不保存用量，请选择“不保存历史”。切换记录模式会保留已有历史，关闭额度图卡只影响回复样式。
 
@@ -245,17 +245,29 @@ docker compose exec -T astrbot sh -c '"$HOME/.local/bin/agy" -p /usage --output-
 - 查询通常在 2 分钟内复用千问和 Codex 的结果，Antigravity 和 Claude 在 3 分钟内复用最近有效采集。到达已知重置时间后会重新采集。发送“刷新”可立即重查，定时采集独立于手动查询缓存。
 
 <a id="codex-resets"></a>
-### Codex 公开重置公告与图卡
+### Codex、Claude Code 和 Antigravity 公开重置公告
 
-“公开重置公告”（`announcements`）独立于账号额度监控和个人提醒。选择“仅收集”或“收集并推送”后，默认每 10 分钟读取 [Codex Resets 状态](https://codex-resets.com/api/v1/status) 和[历史](https://codex-resets.com/api/v1/resets)。请求不携带账号凭据。默认沿用 Codex 的“提醒接收会话”。如需分开发送，可在高级设置中将“公告接收会话”（`announcement_targets`）设为群聊，将个人提醒设为私聊。填入的会话全部无效时会提示错误，不会转发给个人提醒的接收人。**只收个人提醒时请把公告设为“关闭”。**
+在对应平台将「公开重置公告」（`announcements`）设为「收集并推送」，填写「提醒接收会话」并重载。管理员可在目标会话发 `/usage_status` 核对订阅。无需开启额度监控或个人提醒，公开请求不携带账号凭据。
 
-“公告附上 X 推文”（`announcement_post`）仅影响公开公告推送。默认“关闭”（`off`），保留原帖链接。“英文原文”（`en`）附上接口返回的推文正文。“中文翻译”（`zh`）调用 AstrBot 翻译公开推文正文，保留原帖链接。站点自行观测的重置（`observed`）不附推文。
+各平台默认关闭，可单独选「仅收集」或「收集并推送」。默认每 10 分钟更新一次。高级设置中的「公告接收会话」（`announcement_targets`）可单独指定群聊或私聊。留空沿用本平台的提醒会话，填入的会话全部无效时会提示错误并停止推送。首次订阅跳过已发生的旧公告。
+
+| 平台与公开来源 | 公告内容 |
+|---|---|
+| [Claude Resets](https://claude-resets.com/api/resets) | 只收录 Claude 已确认的重置，过滤政策变更和待核实记录。显示适用套餐或用户范围，可手动使用的重置机会如有截止时间会标明。 |
+| [Antigravity Resets](https://antigravity-resets.com/api-docs) | 从[重置历史](https://antigravity-resets.com/api/v1/resets)读取已确认公告，显示来源列出的模型。Gemini 重置不代表 Claude+GPT 同时恢复。 |
+| [Codex Resets](https://codex-resets.com/api/v1/status) | 读取状态和[历史](https://codex-resets.com/api/v1/resets)，支持计划预告和确认。 |
+
+Claude 和 Antigravity 可在高级设置中调整「公告更新间隔」（`claude_reset_interval_minutes`、`agy_reset_interval_minutes`，最低 1 分钟）。开启「查询时显示最近公告」（`show_announcement`）后，`/claude` 和 `/agy` 的文字摘要附上本平台最近 7 天内收集到的最新公告。此开关不启动联网采集。公告无法确认个人余额，请用对应指令加「刷新」核对。
+
+「公告附上 X 推文」或「公告附上站点摘要」（`announcement_post`）默认关闭，保留原帖链接。选 `en` 附上英文内容，选 `zh` 由 AstrBot 翻译。Claude 提供站点整理的摘要，Antigravity 和 Codex 提供推文正文，Codex 站点自行观测的重置（`observed`）不附推文。
 
 在「通用设置 → 重置公告翻译模型」（`general.announcement_translation_provider`）中选择各平台共用的聊天模型，留空使用 AstrBot 全局默认聊天模型。**升级前已选“中文翻译”的用户，升级后会自动调用模型，可能消耗模型额度。** 插件只提交公开正文和翻译指令。同一轮推送中，多个接收会话共享同一正文的译文。未配置可用模型、调用失败、超过 15 秒或未返回中文时，直接附英文原文。
 
 在「通用设置 → 高级设置 → 重置公告翻译提示词」（`general.advanced.announcement_translation_prompt`）中可自定义各平台共用的系统提示词，例如指定术语译法。公告正文单独发送，无需占位符。请保留中文输出要求。留空或只填空白字符时使用内置提示词。
 
-首次订阅会跳过已发生的旧公告，但仍会推送有效的计划预告。每次启动后先从平台核实旧预告，核实前不推送本地缓存的计划。预告和公开确认分别去重。预计时间已到或预告消失不会生成确认。公告只反映平台消息，个人余额请用 `/codex 刷新` 核对。
+#### Codex 计划预告和图卡
+
+首次订阅仍会推送有效的 Codex 计划预告。每次启动后先从平台核实旧预告，核实前不推送本地缓存的计划。预告和公开确认分别去重。预计时间已到或预告消失不会生成确认。公告只反映平台消息，个人余额请用 `/codex 刷新` 核对。
 
 “5 小时独立图表”（`codex_5h_chart`）默认关闭，此时在周图副标题中显示 5 小时摘要。多账号文字列出全部，图卡优先选择有周额度的账号并显示编号。开启“显示重置公告”（`codex_reset_chart`）后，文字附最近匹配的公告，图上仅在原定到期前采样用量下降超过 5 个百分点且有匹配公告时标记提前重置。关闭公告联网后仍能展示已保存的公告。
 

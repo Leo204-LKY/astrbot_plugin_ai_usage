@@ -114,6 +114,44 @@
     "type": "object",
     "collapsed": true,
     "items": {
+      "announcements": {
+        "description": "公开重置公告",
+        "type": "string",
+        "default": "off",
+        "hint": "off 关闭，collect 仅收集，push 收集并推送。公告来自 antigravity-resets.com，可独立于账号额度监控使用。",
+        "options": [
+          "off",
+          "collect",
+          "push"
+        ],
+        "labels": [
+          "关闭",
+          "仅收集",
+          "收集并推送"
+        ]
+      },
+      "announcement_post": {
+        "description": "公告附上 X 推文",
+        "type": "string",
+        "default": "off",
+        "hint": "仅用于公开重置公告推送。中文翻译使用「通用设置 → 重置公告翻译模型」，翻译失败时附上英文原文。",
+        "options": [
+          "off",
+          "en",
+          "zh"
+        ],
+        "labels": [
+          "关闭",
+          "英文原文",
+          "中文翻译"
+        ]
+      },
+      "show_announcement": {
+        "description": "查询时显示最近公告",
+        "type": "bool",
+        "default": false,
+        "hint": "文字摘要附上最近 7 天内收集到的最新公开重置公告。此项不会开启采集。"
+      },
       "agy_enable": {
         "description": "启用额度监控",
         "type": "bool",
@@ -211,6 +249,19 @@
             "type": "text",
             "default": "",
             "hint": "更换套餐后按倍率折算历史周用量。仅适用于 Gemini 共享周额度，不确定时请留空。每行填写“账号别名 | 生效时间 | 倍率”，例如 my-agy | 2026-12-01T00:00:00+08:00 | 5。兼容旧版 JSON 数组。"
+          },
+          "announcement_targets": {
+            "description": "公告接收会话",
+            "type": "list",
+            "default": [],
+            "hint": "单独指定接收公开重置公告的群聊或私聊。留空沿用“提醒接收会话”。可将公告发到群聊，个人提醒发到私聊。",
+            "_special": "umo"
+          },
+          "agy_reset_interval_minutes": {
+            "description": "公告更新间隔（分钟）",
+            "type": "int",
+            "default": 10,
+            "hint": "仅在收集公开重置公告时生效，最低 1 分钟。"
           }
         }
       },
@@ -287,6 +338,44 @@
     "type": "object",
     "collapsed": true,
     "items": {
+      "announcements": {
+        "description": "公开重置公告",
+        "type": "string",
+        "default": "off",
+        "hint": "off 关闭，collect 仅收集，push 收集并推送。公告来自 claude-resets.com，可独立于账号额度监控使用。",
+        "options": [
+          "off",
+          "collect",
+          "push"
+        ],
+        "labels": [
+          "关闭",
+          "仅收集",
+          "收集并推送"
+        ]
+      },
+      "announcement_post": {
+        "description": "公告附上站点摘要",
+        "type": "string",
+        "default": "off",
+        "hint": "摘要由 Claude Resets 整理。中文翻译使用通用设置中的翻译模型，失败时附英文摘要。",
+        "options": [
+          "off",
+          "en",
+          "zh"
+        ],
+        "labels": [
+          "关闭",
+          "英文摘要",
+          "中文翻译"
+        ]
+      },
+      "show_announcement": {
+        "description": "查询时显示最近公告",
+        "type": "bool",
+        "default": false,
+        "hint": "文字摘要附上最近 7 天内收集到的最新公开重置公告。此项不会开启采集。"
+      },
       "enable_claude": {
         "description": "启用额度监控",
         "type": "bool",
@@ -360,6 +449,19 @@
             "type": "string",
             "default": "",
             "hint": "用于区分不同账号的历史记录和重置提醒。切换账号时请更换别名，留空沿用未设置别名时的记录。"
+          },
+          "announcement_targets": {
+            "description": "公告接收会话",
+            "type": "list",
+            "default": [],
+            "hint": "单独指定接收公开重置公告的群聊或私聊。留空沿用“提醒接收会话”。可将公告发到群聊，个人提醒发到私聊。",
+            "_special": "umo"
+          },
+          "claude_reset_interval_minutes": {
+            "description": "公告更新间隔（分钟）",
+            "type": "int",
+            "default": 10,
+            "hint": "仅在收集公开重置公告时生效，最低 1 分钟。"
           }
         }
       },

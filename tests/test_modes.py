@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from test_usage import agy, load_plugin, qw, qwen_report, Store
 from astrbot_plugin_ai_usage import agy_report, claude_report
 from astrbot_plugin_ai_usage.codex_collectors import CodexAccount, CodexCollector, CodexSnapshot
-from astrbot_plugin_ai_usage.codex_reset_collectors import Reset, parse_resets
+from astrbot_plugin_ai_usage.codex_reset_collectors import Reset, parse_agy_resets, parse_claude_resets, parse_resets
 from astrbot_plugin_ai_usage.quota import QuotaMultipliers
 from astrbot_plugin_ai_usage.settings import PROVIDERS, get_setting, migrate_config
 
@@ -236,6 +236,71 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         bot.context.send_message.assert_awaited_once()
         self.assertEqual(bot.store.since(0), {})
 
+    async def test_public_platform_routes_and_posts(self):
+        other = "test:GroupMessage:88"
+        bot = self.make_bot({
+            "claude": {"announcements": "push", "claude_reset_targets": [TARGET], "announcement_post": "en"},
+            "antigravity": {"announcements": "push", "agy_reset_targets": [TARGET],
+                            "advanced": {"announcement_targets": [other]}},
+        })
+        self.assertIsNone(bot._claude_task)
+        self.assertIsNone(bot._agy_task)
+        date = datetime.fromtimestamp(self.now - 10, timezone.utc).isoformat()
+        url = "https://x.com/example/status/12"
+        row = {"kind": "reset", "date": date, "url": url, "scope": "Max", "note": "Summary",
+               "resetType": "banked", "usableUntil": "2027-03-01T12:00:00Z"}
+        claude = parse_claude_resets({"providers": {"claude": {"events": [
+            None, dict(row, date="invalid"), dict(row, date=None),
+            row, dict(row, kind="policy"), dict(row, id="13"), dict(row, url="https://example.org"),
+        ]}, "codex": {"events": [row]}}, "meta": {"provisionalEventIds": ["13"]}})
+        self.assertEqual(len(claude), 1)
+        with self.assertRaises(ValueError):
+            parse_agy_resets({"resets": [{"url": url, "type": "regular"}]})
+        agy_events = parse_agy_resets({"resets": [{"url": url, "timestamp": date, "type": "regular",
+                                                   "models": ["Gemini"], "quoteText": "Post"}]})
+        sources = {events[0].source: AsyncMock(return_value=events) for events in (claude, agy_events)}
+        module = self.plugin.__module__
+        with patch.dict(module + ".SOURCES", sources), patch(module + ".fetch_status") as status, \
+                patch("asyncio.sleep", new=AsyncMock(side_effect=StopAsyncIteration)), \
+                patch(module + ".MessageChain") as chain:
+            chain.return_value.message.side_effect = lambda text: text
+            for _ in range(2):
+                with self.assertRaises(StopAsyncIteration):
+                    await bot._announcement_loop(set(sources))
+                await bot._push_resets()
+            status.assert_not_called()
+        self.assertEqual(bot.context.send_message.await_count, 2)
+        messages = dict(call.args for call in bot.context.send_message.await_args_list)
+        self.assertIn("站点摘要（英文原文）：Summary", messages[TARGET])
+        self.assertIn("使用截止", messages[TARGET])
+        self.assertNotIn("额度已重置", messages[TARGET])
+        self.assertIn("Gemini", messages[other])
+        self.assertNotIn("Post", messages[other])
+        self.assertNotIn("查询余额", messages[other])
+        self.assertEqual(bot.store.reset_events(0), [])
+        self.assertIn("/agy 刷新", agy_events[0].notification(timezone.utc))
+
+    async def test_public_subscription_starts_and_summary(self):
+        cfg = {"claude": {"announcements": "collect", "show_announcement": True,
+                          "enable_claude": True, "record_mode": "manual", "claude_reset_targets": [TARGET]},
+               "antigravity": {"announcements": "push", "agy_reset_targets": [TARGET]}}
+        bot = self.make_bot(cfg)
+        source = "claude-resets.com"
+        old = Reset("claude:x:1", self.now - 300, "regular", "", source, plan="Max")
+        bot.store.record_events([old], set(), self.now)
+        with patch.object(bot, "_collect_claude", return_value=[
+            agy.Sample("claude", "weekly", "Claude", 30, self.now + 3600, agy.WEEK, self.now)
+        ]):
+            await bot.claude(self.target)
+        self.assertIn("Claude Code 重置公告", self.target.send.call_args.args[0])
+        cfg["claude"]["announcements"] = "push"
+        self.now += 100
+        bot = self.make_bot(cfg)
+        missed = Reset("claude:x:2", self.now - 250, "regular", "", source)
+        new = Reset("claude:x:3", self.now - 150, "regular", "", source)
+        bot.store.record_events([old, missed, new], {TARGET}, self.now)
+        self.assertEqual(bot.store.pending_resets(), [(TARGET, new)])
+
     async def test_announcement_post_modes(self):
         targets = {TARGET, "test:GroupMessage:88"}
         bot = self.make_bot({"codex": {"announcements": "push", "codex_reset_targets": list(targets)}})
@@ -301,14 +366,14 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         bot = self.make_bot(cfg)
         bot._codex.configured_accounts = Mock(return_value={"acct"})
         event = Reset("x:42", self.now - 10, "regular", "", "codex-resets.com")
-        bot.store.record_events([event], bot._announcement_targets, self.now)
+        bot.store.record_events([event], bot._announcement_routes["codex-resets.com"], self.now)
         bot._save("codex", [agy.Sample("codex", "acct:weekly", "", 40, self.now - 20, agy.WEEK, self.now - 60)])
         self.assertEqual([(target, item.source) for target, item in bot.store.pending_resets()],
                          [(TARGET, "weekly"), (public, event.source)])
         await bot._push_resets()
         self.assertCountEqual([call.args[0] for call in bot.context.send_message.await_args_list], [TARGET, public])
         cfg["codex"]["advanced"]["announcement_targets"] = ["bad"]
-        self.assertEqual(self.make_bot(cfg)._announcement_targets, set())
+        self.assertEqual(self.make_bot(cfg)._announcement_routes["codex-resets.com"], set())
 
     async def test_cache_expires_at_reset(self):
         bot = self.make_bot(all_platforms("off", False))
